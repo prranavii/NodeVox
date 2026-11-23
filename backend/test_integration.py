@@ -125,6 +125,9 @@ def test_fastapi_and_websocket():
     assert "whisper_model" in health_data["config"]
     assert "ollama_model" in health_data["config"]
     assert "vad_silence_threshold_sec" in health_data["config"]
+    assert "ollama" in health_data
+    assert "reachable" in health_data["ollama"]
+    assert "model" in health_data["ollama"]
 
     # 2. Test mock websocket message passing
     mock_ws = MockWebSocket()

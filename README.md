@@ -66,10 +66,14 @@
 
 Before running NodeVox, ensure the following are installed:
 
-1. **Python 3.10+**: [python.org](https://www.python.org/)
+1. **Python 3.11 or 3.12**: [python.org](https://www.python.org/)
 2. **Node.js 18+ & npm**: [nodejs.org](https://nodejs.org/)
 3. **Ollama**: [ollama.com](https://ollama.com/)
-   * Start Ollama and pull your preferred tool-calling SLM:
+   * Start the Ollama background daemon:
+     ```bash
+     ollama serve
+     ```
+   * In another terminal, pull the recommended tool-calling SLM:
      ```bash
      ollama pull qwen2.5:7b
      ```
@@ -98,9 +102,9 @@ cp .env.example .env
 
 ---
 
-### 2. Backend Setup
+### 2. Backend Setup (FastAPI & Voice Engine)
 
-1. **Create and activate a virtual environment**:
+1. **Create and activate a virtual environment (Python 3.11 / 3.12)**:
    * *Windows (PowerShell)*:
      ```powershell
      python -m venv venv
@@ -117,21 +121,21 @@ cp .env.example .env
    pip install -r backend/requirements.txt
    ```
 
-3. **Verify backend setup**:
+3. **Verify backend setup & unit tests**:
    ```bash
    python backend/test_integration.py
    ```
 
 4. **Start the FastAPI server**:
    ```bash
-   uvicorn backend.main:app --host 0.0.0.0 --port 8000 --reload
+   uvicorn backend.main:app --host 127.0.0.1 --port 8000 --reload
    ```
-   * Health endpoint: `http://localhost:8000/health`
-   * WebSocket endpoint: `ws://localhost:8000/ws/voice`
+   * Health & Ollama diagnostics: `http://127.0.0.1:8000/health`
+   * WebSocket endpoint: `ws://127.0.0.1:8000/ws/voice`
 
 ---
 
-### 3. Frontend Setup
+### 3. Frontend Setup (React & React Flow Canvas)
 
 In a separate terminal window:
 
@@ -149,7 +153,7 @@ In a separate terminal window:
    ```bash
    npm run dev
    ```
-   * Open your browser to `http://localhost:5173`.
+   * Open your browser to `http://127.0.0.1:5173` (or `http://localhost:5173`).
 
 ---
 
@@ -159,7 +163,7 @@ Configuration defaults can be customized via `.env` or system environment variab
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
-| `HOST` | `0.0.0.0` | Backend bind address |
+| `HOST` | `127.0.0.1` | Backend bind address |
 | `PORT` | `8000` | Backend HTTP/WebSocket port |
 | `OLLAMA_HOST` | `http://localhost:11434` | Ollama API service host |
 | `OLLAMA_MODEL` | `qwen2.5:7b` | Tool-calling SLM model tag |
@@ -168,7 +172,7 @@ Configuration defaults can be customized via `.env` or system environment variab
 | `VAD_SILENCE_THRESHOLD_SEC` | `1.2` | Seconds of silence to trigger turn processing |
 | `KOKORO_VOICE` | `af_heart` | Kokoro TTS voice persona |
 | `ESPEAK_LIBRARY_PATH` | *(auto-detected)* | Custom path to `libespeak-ng.dll` (Windows) |
-| `VITE_WS_URL` | `ws://<host>:8000/ws/voice` | Frontend WebSocket target |
+| `VITE_WS_URL` | `ws://127.0.0.1:8000/ws/voice` | Frontend WebSocket target |
 
 ---
 

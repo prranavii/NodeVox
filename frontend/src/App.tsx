@@ -102,7 +102,7 @@ const getWsBackendUrl = (): string => {
     return meta.env.VITE_WS_URL;
   }
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const hostname = window.location.hostname || 'localhost';
+  const hostname = window.location.hostname || '127.0.0.1';
   return `${protocol}//${hostname}:8000/ws/voice`;
 };
 
@@ -139,14 +139,30 @@ function DiagramCanvas() {
     []
   );
 
+  // Stop and purge queued TTS audio playback immediately
+  const stopAudioPlayback = useCallback(() => {
+    audioPlayQueue.current = [];
+    if (playbackContextRef.current && playbackContextRef.current.state !== 'closed') {
+      try {
+        playbackContextRef.current.close();
+      } catch (e) {
+        // AudioContext close error ignore
+      }
+      playbackContextRef.current = null;
+    }
+    isPlayingAudio.current = false;
+  }, []);
+
   // Process and play incoming audio buffers sequentially
   const playNextAudio = useCallback(async () => {
     if (audioPlayQueue.current.length === 0) {
       isPlayingAudio.current = false;
+      setAgentState('listening');
       return;
     }
 
     isPlayingAudio.current = true;
+    setAgentState('speaking');
     const arrayBuffer = audioPlayQueue.current.shift()!;
 
     try {
@@ -186,6 +202,7 @@ function DiagramCanvas() {
       }
     } catch (err) {
       console.error('Failed to parse incoming audio payload:', err);
+      setAgentState('listening');
     }
   }, [playNextAudio]);
 
@@ -257,6 +274,11 @@ function DiagramCanvas() {
             if (data.data) {
               queueAudioForPlayback(data.data);
             }
+          } else if (data.type === 'error') {
+            setAgentState('listening');
+            if (data.message) {
+              setAgentReply(`Notice: ${data.message}`);
+            }
           }
         } catch (err) {
           console.error('Error handling WebSocket message:', err);
@@ -265,10 +287,15 @@ function DiagramCanvas() {
 
       ws.onclose = () => {
         setWsStatus('disconnected');
+        setAgentState('listening');
+        stopAudioPlayback();
         reconnectTimeout = setTimeout(connectWebSocket, 3000);
       };
 
       ws.onerror = () => {
+        setWsStatus('disconnected');
+        setAgentState('listening');
+        stopAudioPlayback();
         ws.close();
       };
     };
@@ -281,10 +308,11 @@ function DiagramCanvas() {
         wsRef.current.close();
       }
     };
-  }, [applyLayout, queueAudioForPlayback]);
+  }, [applyLayout, queueAudioForPlayback, stopAudioPlayback]);
 
   // Start microphone streaming (16kHz mono 16-bit PCM)
   const startMicrophone = async () => {
+    stopAudioPlayback();
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
@@ -362,10 +390,12 @@ function DiagramCanvas() {
 
   // Reset diagram
   const handleResetDiagram = () => {
+    stopAudioPlayback();
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       wsRef.current.send(JSON.stringify({ type: 'reset' }));
       setTranscript('');
       setAgentReply('Diagram reset. Start describing a system.');
+      setAgentState('listening');
     }
   };
 
@@ -401,6 +431,7 @@ function DiagramCanvas() {
   const handleSendText = (e: React.FormEvent) => {
     e.preventDefault();
     if (!manualText.trim() || !wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
+    stopAudioPlayback();
     wsRef.current.send(JSON.stringify({ type: 'text_query', text: manualText.trim() }));
     setTranscript(manualText.trim());
     setManualText('');

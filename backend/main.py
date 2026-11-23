@@ -56,6 +56,7 @@ shared_tts = KokoroTTS(voice=KOKORO_VOICE)
 @app.get("/health")
 async def health_check():
     """Health check endpoint providing engine configuration and readiness info."""
+    agent_health = await OllamaAgent(host=OLLAMA_HOST, model=OLLAMA_MODEL).check_health()
     return {
         "status": "ok",
         "app": "NodeVox",
@@ -67,6 +68,7 @@ async def health_check():
             "vad_silence_threshold_sec": VAD_SILENCE_THRESHOLD_SEC,
             "kokoro_voice": KOKORO_VOICE,
         },
+        "ollama": agent_health,
     }
 
 
@@ -121,68 +123,87 @@ async def websocket_voice_endpoint(websocket: WebSocket):
             await websocket.send_text(json.dumps({"type": "status", "state": "listening"}))
             return
 
-        # 1. Update status to thinking
-        await websocket.send_text(
-            json.dumps({
-                "type": "status",
-                "state": "thinking",
-            })
-        )
-
-        def sync_diagram_callback() -> None:
-            # Called synchronously inside agent tool execution; schedule async broadcast
-            asyncio.create_task(broadcast_diagram())
-
-        # 2. Call Ollama agent with tool calling
+        has_spoken_audio = False
         try:
-            agent_reply = await agent.chat(
-                user_text=clean_text,
-                diagram=diagram,
-                on_diagram_change=sync_diagram_callback,
+            # 1. Update status to thinking
+            await websocket.send_text(
+                json.dumps({
+                    "type": "status",
+                    "state": "thinking",
+                })
             )
-        except Exception as err:
-            logger.error("Error during agent chat: %s", err)
-            agent_reply = "I had trouble processing that request with the local language model."
 
-        # Ensure final diagram state is synced
-        await broadcast_diagram()
+            def sync_diagram_callback() -> None:
+                # Called synchronously inside agent tool execution; schedule async broadcast
+                asyncio.create_task(broadcast_diagram())
 
-        # 3. Send spoken text reply to client
-        await websocket.send_text(
-            json.dumps({
-                "type": "agent_reply",
-                "text": agent_reply,
-            })
-        )
+            # 2. Call Ollama agent with tool calling
+            try:
+                agent_reply = await agent.chat(
+                    user_text=clean_text,
+                    diagram=diagram,
+                    on_diagram_change=sync_diagram_callback,
+                )
+            except Exception as err:
+                logger.error("Error during agent chat: %s", err)
+                agent_reply = "I had trouble processing that request with the local language model."
 
-        # 4. Synthesize spoken reply with Kokoro TTS (in background thread)
-        try:
-            wav_bytes = await asyncio.to_thread(shared_tts.synthesize_wav, agent_reply)
-            if wav_bytes:
-                b64_audio = base64.b64encode(wav_bytes).decode("ascii")
+            # Ensure final diagram state is synced
+            await broadcast_diagram()
+
+            # 3. Send spoken text reply to client
+            await websocket.send_text(
+                json.dumps({
+                    "type": "agent_reply",
+                    "text": agent_reply,
+                })
+            )
+
+            # 4. Synthesize spoken reply with Kokoro TTS (in background thread)
+            try:
+                wav_bytes = await asyncio.to_thread(shared_tts.synthesize_wav, agent_reply)
+                if wav_bytes:
+                    b64_audio = base64.b64encode(wav_bytes).decode("ascii")
+                    await websocket.send_text(
+                        json.dumps({
+                            "type": "status",
+                            "state": "speaking",
+                        })
+                    )
+                    await websocket.send_text(
+                        json.dumps({
+                            "type": "audio",
+                            "data": b64_audio,
+                            "format": "wav",
+                        })
+                    )
+                    has_spoken_audio = True
+            except Exception as err:
+                logger.warning("TTS generation skipped: %s", err)
+
+        except Exception as unhandled_err:
+            logger.error("Unhandled error processing utterance: %s", unhandled_err)
+            try:
                 await websocket.send_text(
                     json.dumps({
-                        "type": "status",
-                        "state": "speaking",
+                        "type": "error",
+                        "message": str(unhandled_err),
                     })
                 )
-                await websocket.send_text(
-                    json.dumps({
-                        "type": "audio",
-                        "data": b64_audio,
-                        "format": "wav",
-                    })
-                )
-        except Exception as err:
-            logger.warning("TTS generation skipped: %s", err)
-
-        # 5. Return to listening status
-        await websocket.send_text(
-            json.dumps({
-                "type": "status",
-                "state": "listening",
-            })
-        )
+            except Exception:
+                pass
+        finally:
+            # If no audio is scheduled for playback, guarantee return to listening state
+            try:
+                if not has_spoken_audio:
+                    await websocket.send_text(
+                        json.dumps({
+                            "type": "status",
+                            "state": "listening",
+                        })
+                    )
+            except Exception:
+                pass
 
     try:
         while True:
@@ -267,6 +288,6 @@ async def websocket_voice_endpoint(websocket: WebSocket):
 if __name__ == "__main__":
     import uvicorn
     port = int(os.getenv("PORT", "8000"))
-    host = os.getenv("HOST", "0.0.0.0")
+    host = os.getenv("HOST", "127.0.0.1")
     logger.info("Starting NodeVox backend on %s:%d...", host, port)
     uvicorn.run("backend.main:app", host=host, port=port, reload=False)

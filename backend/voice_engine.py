@@ -203,11 +203,44 @@ class OllamaAgent:
     )
 
     def __init__(self, host: str = OLLAMA_HOST, model: str = OLLAMA_MODEL) -> None:
-        self.host = host.rstrip("/")
-        self.model = model
+        self.host = (os.getenv("OLLAMA_HOST") or host).rstrip("/")
+        self.model = os.getenv("OLLAMA_MODEL") or model
         self.conversation_history: List[Dict[str, Any]] = [
             {"role": "system", "content": self.SYSTEM_PROMPT}
         ]
+
+    async def check_health(self) -> Dict[str, Any]:
+        """Probes Ollama service connectivity and checks if the configured model is installed."""
+        try:
+            async with httpx.AsyncClient(timeout=3.0) as client:
+                res = await client.get(f"{self.host}/api/tags")
+                if res.status_code == 200:
+                    data = res.json()
+                    models = [m.get("name", "") for m in data.get("models", [])]
+                    # Direct match or partial match (e.g. qwen2.5:7b or qwen2.5:7b-instruct-q4_K_M)
+                    is_installed = any(
+                        self.model == m
+                        or m.startswith(f"{self.model}:")
+                        or m.startswith(self.model)
+                        or (":" in self.model and m.split(":")[0] == self.model.split(":")[0])
+                        for m in models
+                    )
+                    return {
+                        "reachable": True,
+                        "host": self.host,
+                        "model": self.model,
+                        "model_installed": is_installed,
+                        "available_models": models,
+                    }
+        except Exception as e:
+            logger.debug("Ollama health check failed: %s", e)
+        return {
+            "reachable": False,
+            "host": self.host,
+            "model": self.model,
+            "model_installed": False,
+            "available_models": [],
+        }
 
     async def chat(
         self,
@@ -236,6 +269,17 @@ class OllamaAgent:
                 res = await client.post(f"{self.host}/api/chat", json=payload)
                 res.raise_for_status()
                 data = res.json()
+        except httpx.HTTPStatusError as e:
+            if e.response.status_code == 404:
+                err_msg = f"Model '{self.model}' was not found in Ollama. Please run: ollama pull {self.model}"
+                logger.error(err_msg)
+                return err_msg
+            logger.error("Ollama HTTP %d error: %s", e.response.status_code, e.response.text)
+            return f"Ollama error: HTTP {e.response.status_code}. Check if model '{self.model}' is available."
+        except (httpx.ConnectError, httpx.ConnectTimeout) as e:
+            err_msg = f"Cannot reach Ollama at {self.host}. Please ensure Ollama is running ('ollama serve')."
+            logger.error(err_msg)
+            return err_msg
         except Exception as e:
             logger.error("Ollama API request failed: %s", e)
             return "I couldn't reach the local Ollama instance. Please make sure Ollama is running."
