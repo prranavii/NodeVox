@@ -1,0 +1,398 @@
+"""
+voice_engine.py - Local-first voice pipeline for NodeVox.
+Integrates:
+- Silero VAD (or energy fallback) with configurable silence pause detection (~1.0-1.3s)
+- Faster-Whisper (distil-small.en, int8 CPU execution) for Speech-to-Text
+- Local Ollama SLM with native tool calling and concise voice conversational persona
+- Kokoro TTS for offline speech generation
+"""
+
+from __future__ import annotations
+
+import io
+import os
+import time
+import wave
+import logging
+from typing import Any, Callable, Dict, List, Optional, Tuple
+import numpy as np
+import httpx
+
+try:
+    import soundfile as sf
+except ImportError:
+    sf = None
+
+from backend.diagram_state import DiagramState, OLLAMA_TOOLS
+
+logger = logging.getLogger("nodevox.voice_engine")
+logging.basicConfig(level=logging.INFO)
+
+# Configuration defaults via environment variables
+WHISPER_MODEL = os.getenv("WHISPER_MODEL", "distil-small.en")
+WHISPER_COMPUTE_TYPE = os.getenv("WHISPER_COMPUTE_TYPE", "int8")
+OLLAMA_HOST = os.getenv("OLLAMA_HOST", "http://localhost:11434")
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen2.5:7b")
+VAD_SILENCE_THRESHOLD_SEC = float(os.getenv("VAD_SILENCE_THRESHOLD_SEC", "1.2"))
+KOKORO_VOICE = os.getenv("KOKORO_VOICE", "af_heart")
+SAMPLE_RATE = 16000
+
+
+class VADBuffer:
+    """
+    Buffers 16kHz mono PCM audio chunks, tracks voice activity, and emits
+    completed speech segments after a configurable pause threshold.
+    """
+
+    def __init__(self, silence_threshold_sec: float = VAD_SILENCE_THRESHOLD_SEC) -> None:
+        self.silence_threshold_sec = silence_threshold_sec
+        self.sample_rate = SAMPLE_RATE
+        self.chunk_size = 512  # Silero VAD standard chunk size for 16kHz
+        self.vad_model = None
+        self._init_vad()
+
+        # Buffer state
+        self._raw_pcm_buffer = bytearray()
+        self._is_speaking = False
+        self._speech_frames: List[np.ndarray] = []
+        self._pre_buffer: List[np.ndarray] = []
+        self._pre_buffer_max_frames = int(0.3 * self.sample_rate / self.chunk_size)  # ~300ms
+        self._silence_start_time: Optional[float] = None
+
+    def _init_vad(self) -> None:
+        try:
+            import torch
+            model, _ = torch.hub.load(
+                repo_or_dir="snakers4/silero-vad",
+                model="silero_vad",
+                force_reload=False,
+                trust_repo=True
+            )
+            model.eval()
+            self.vad_model = model
+            logger.info("Silero VAD model initialized successfully.")
+        except Exception as e:
+            logger.warning(
+                "Silero VAD not loaded (%s). Using adaptive energy-based voice activity fallback.", e
+            )
+            self.vad_model = None
+
+    def _is_voice(self, frame_float32: np.ndarray) -> bool:
+        """Determines if a 512-sample frame contains human speech."""
+        if self.vad_model is not None:
+            try:
+                import torch
+                tensor = torch.from_numpy(frame_float32).float()
+                prob = self.vad_model(tensor, self.sample_rate).item()
+                return prob > 0.5
+            except Exception:
+                pass
+
+        # Adaptive RMS energy fallback
+        rms = np.sqrt(np.mean(frame_float32 ** 2) + 1e-9)
+        return rms > 0.015
+
+    def push_audio_chunk(self, chunk_bytes: bytes) -> Optional[np.ndarray]:
+        """
+        Processes incoming 16kHz 16-bit signed PCM chunk.
+        Returns a complete utterance as float32 numpy array if speech just finished, else None.
+        """
+        self._raw_pcm_buffer.extend(chunk_bytes)
+        bytes_per_frame = self.chunk_size * 2  # 16-bit = 2 bytes per sample
+
+        completed_utterance: Optional[np.ndarray] = None
+
+        while len(self._raw_pcm_buffer) >= bytes_per_frame:
+            frame_bytes = self._raw_pcm_buffer[:bytes_per_frame]
+            del self._raw_pcm_buffer[:bytes_per_frame]
+
+            int16_samples = np.frombuffer(frame_bytes, dtype=np.int16)
+            float32_samples = int16_samples.astype(np.float32) / 32768.0
+
+            has_voice = self._is_voice(float32_samples)
+            now = time.time()
+
+            if has_voice:
+                if not self._is_speaking:
+                    self._is_speaking = True
+                    self._speech_frames = list(self._pre_buffer)
+                self._speech_frames.append(float32_samples)
+                self._silence_start_time = None
+            else:
+                if self._is_speaking:
+                    self._speech_frames.append(float32_samples)
+                    if self._silence_start_time is None:
+                        self._silence_start_time = now
+                    if now - self._silence_start_time >= self.silence_threshold_sec:
+                        # Speech pause threshold met - extract complete segment
+                        min_frames = int(0.3 * self.sample_rate / self.chunk_size)
+                        if len(self._speech_frames) >= min_frames:
+                            completed_utterance = np.concatenate(self._speech_frames)
+                        self._is_speaking = False
+                        self._speech_frames = []
+                        self._silence_start_time = None
+                else:
+                    self._pre_buffer.append(float32_samples)
+                    if len(self._pre_buffer) > self._pre_buffer_max_frames:
+                        self._pre_buffer.pop(0)
+
+        return completed_utterance
+
+    def reset(self) -> None:
+        self._raw_pcm_buffer.clear()
+        self._is_speaking = False
+        self._speech_frames.clear()
+        self._pre_buffer.clear()
+        self._silence_start_time = None
+
+
+class FasterWhisperSTT:
+    """Wrapper for fast, local CPU transcription using faster-whisper."""
+
+    def __init__(self, model_size: str = WHISPER_MODEL, compute_type: str = WHISPER_COMPUTE_TYPE) -> None:
+        self.model_size = model_size
+        self.compute_type = compute_type
+        self._model = None
+
+    def _load_model(self) -> Any:
+        if self._model is None:
+            try:
+                from faster_whisper import WhisperModel
+                logger.info("Loading faster-whisper model '%s' (compute_type=%s)...", self.model_size, self.compute_type)
+                self._model = WhisperModel(self.model_size, device="cpu", compute_type=self.compute_type)
+                logger.info("faster-whisper model loaded.")
+            except Exception as e:
+                logger.error("Failed to load faster-whisper model: %s", e)
+                raise
+        return self._model
+
+    def transcribe(self, audio: np.ndarray) -> str:
+        """Transcribes 16kHz float32 audio array into English text."""
+        try:
+            model = self._load_model()
+            segments, _ = model.transcribe(
+                audio,
+                language="en",
+                beam_size=5,
+                vad_filter=True,
+                vad_parameters=dict(min_silence_duration_ms=500),
+            )
+            text = " ".join([seg.text.strip() for seg in segments]).strip()
+            return text
+        except Exception as e:
+            logger.error("Transcription error: %s", e)
+            return ""
+
+
+class OllamaAgent:
+    """
+    Manages communication with local Ollama instance, native tool calling,
+    and diagram mutations.
+    """
+
+    SYSTEM_PROMPT = (
+        "You are NodeVox, a concise voice thinking partner for system design and architecture modeling.\n"
+        "Your role is to listen to the user describing software architectures, cloud services, and workflows, "
+        "and proactively update the live diagram using your tools.\n\n"
+        "Strict rules:\n"
+        "1. Whenever components, services, databases, queues, or connections are mentioned, call the provided tools "
+        "(add_or_update_node, connect_nodes, remove_node, reset_diagram) to mutate the graph.\n"
+        "2. Spoken responses must be CONCISE: strictly 1 to 2 short sentences.\n"
+        "3. Speak in plain conversational English. NEVER use markdown symbols (no **, *, #, `), bullet lists, or URLs.\n"
+        "4. If a connection, protocol, or data flow is ambiguous, ask at most ONE brief clarifying question."
+    )
+
+    def __init__(self, host: str = OLLAMA_HOST, model: str = OLLAMA_MODEL) -> None:
+        self.host = host.rstrip("/")
+        self.model = model
+        self.conversation_history: List[Dict[str, Any]] = [
+            {"role": "system", "content": self.SYSTEM_PROMPT}
+        ]
+
+    async def chat(
+        self,
+        user_text: str,
+        diagram: DiagramState,
+        on_diagram_change: Optional[Callable[[], None]] = None
+    ) -> str:
+        """
+        Sends user message to Ollama with tool definitions, executes any tool calls
+        against diagram_state, updates the client, and returns concise voice reply.
+        """
+        self.conversation_history.append({"role": "user", "content": user_text})
+
+        payload = {
+            "model": self.model,
+            "messages": self.conversation_history,
+            "tools": OLLAMA_TOOLS,
+            "stream": False,
+            "options": {
+                "temperature": 0.2,
+            }
+        }
+
+        try:
+            async with httpx.AsyncClient(timeout=45.0) as client:
+                res = await client.post(f"{self.host}/api/chat", json=payload)
+                res.raise_for_status()
+                data = res.json()
+        except Exception as e:
+            logger.error("Ollama API request failed: %s", e)
+            return "I couldn't reach the local Ollama instance. Please make sure Ollama is running."
+
+        message = data.get("message", {})
+        tool_calls = message.get("tool_calls", [])
+
+        # Execute tool calls if SLM invoked any
+        diagram_changed = False
+        if tool_calls:
+            self.conversation_history.append(message)
+
+            for call in tool_calls:
+                func = call.get("function", {})
+                name = func.get("name")
+                args = func.get("arguments", {})
+
+                result_text = "Unknown tool"
+                if name == "add_or_update_node":
+                    result_text = diagram.add_or_update_node(
+                        node_id=args.get("node_id", ""),
+                        label=args.get("label", ""),
+                        category=args.get("category", "service")
+                    )
+                    diagram_changed = True
+                elif name == "connect_nodes":
+                    result_text = diagram.connect_nodes(
+                        source_id=args.get("source_id", ""),
+                        target_id=args.get("target_id", ""),
+                        label=args.get("label", "")
+                    )
+                    diagram_changed = True
+                elif name == "remove_node":
+                    result_text = diagram.remove_node(node_id=args.get("node_id", ""))
+                    diagram_changed = True
+                elif name == "reset_diagram":
+                    result_text = diagram.reset_diagram()
+                    diagram_changed = True
+
+                self.conversation_history.append({
+                    "role": "tool",
+                    "content": result_text
+                })
+
+            if diagram_changed and on_diagram_change:
+                on_diagram_change()
+
+            # Second turn to obtain the natural spoken response following tool execution
+            follow_up_payload = {
+                "model": self.model,
+                "messages": self.conversation_history,
+                "stream": False,
+                "options": {"temperature": 0.3}
+            }
+            try:
+                async with httpx.AsyncClient(timeout=45.0) as client:
+                    res2 = await client.post(f"{self.host}/api/chat", json=follow_up_payload)
+                    res2.raise_for_status()
+                    data2 = res2.json()
+                    final_reply = data2.get("message", {}).get("content", "").strip()
+            except Exception as e:
+                logger.error("Ollama follow-up call failed: %s", e)
+                final_reply = "Updated the diagram."
+        else:
+            final_reply = message.get("content", "").strip()
+
+        # Clean any remaining markdown formatting from spoken reply
+        clean_reply = final_reply.replace("*", "").replace("#", "").replace("`", "").strip()
+        self.conversation_history.append({"role": "assistant", "content": clean_reply})
+
+        # Cap conversation context to last 20 messages to prevent unbounded token growth
+        if len(self.conversation_history) > 25:
+            self.conversation_history = [self.conversation_history[0]] + self.conversation_history[-20:]
+
+        return clean_reply or "Got it."
+
+    def reset(self) -> None:
+        self.conversation_history = [{"role": "system", "content": self.SYSTEM_PROMPT}]
+
+
+def _configure_espeak_ng() -> None:
+    """Configures espeak-ng library path for phonemizer on Windows if needed."""
+    if "PHONEMIZER_ESPEAK_LIBRARY" in os.environ:
+        return
+
+    custom_path = os.getenv("ESPEAK_LIBRARY_PATH")
+    if custom_path and os.path.exists(custom_path):
+        os.environ["PHONEMIZER_ESPEAK_LIBRARY"] = custom_path
+        logger.info("Using configured espeak-ng library: %s", custom_path)
+        return
+
+    if os.name == "nt":
+        common_candidates = [
+            r"C:\Program Files\eSpeak NG\libespeak-ng.dll",
+            r"C:\Program Files\eSpeak NG\espeak-ng.dll",
+            r"C:\Program Files (x86)\eSpeak NG\libespeak-ng.dll",
+            r"C:\Program Files (x86)\eSpeak NG\espeak-ng.dll",
+        ]
+        for candidate in common_candidates:
+            if os.path.exists(candidate):
+                os.environ["PHONEMIZER_ESPEAK_LIBRARY"] = candidate
+                logger.info("Auto-detected espeak-ng library at: %s", candidate)
+                break
+
+
+class KokoroTTS:
+    """Offline speech synthesizer using Kokoro TTS."""
+
+    def __init__(self, voice: str = KOKORO_VOICE) -> None:
+        self.voice = voice
+        self._pipeline = None
+
+    def _load_pipeline(self) -> Any:
+        if self._pipeline is None:
+            try:
+                _configure_espeak_ng()
+                from kokoro import KPipeline
+                logger.info("Loading Kokoro TTS pipeline (voice='%s')...", self.voice)
+                self._pipeline = KPipeline(lang_code='a')  # American English
+                logger.info("Kokoro TTS pipeline loaded successfully.")
+            except Exception as e:
+                logger.warning("Kokoro TTS not available (%s). TTS output will be skipped.", e)
+                self._pipeline = None
+        return self._pipeline
+
+    def synthesize_wav(self, text: str) -> Optional[bytes]:
+        """Synthesizes text into 24kHz WAV audio bytes."""
+        clean_text = text.replace("*", "").replace("#", "").replace("`", "").strip()
+        if not clean_text:
+            return None
+
+        pipeline = self._load_pipeline()
+        if pipeline is None:
+            return None
+
+        try:
+            generator = pipeline(clean_text, voice=self.voice, speed=1.0, split_pattern=r'\n+')
+            audio_segments = []
+            for _, _, audio in generator:
+                audio_segments.append(audio)
+
+            if not audio_segments:
+                return None
+
+            combined_audio = np.concatenate(audio_segments)
+            buf = io.BytesIO()
+            if sf is not None:
+                sf.write(buf, combined_audio, 24000, format="WAV")
+            else:
+                # Fallback to standard library wave module
+                int16_audio = (np.clip(combined_audio, -1.0, 1.0) * 32767).astype(np.int16)
+                with wave.open(buf, "wb") as wf:
+                    wf.setnchannels(1)
+                    wf.setsampwidth(2)
+                    wf.setframerate(24000)
+                    wf.writeframes(int16_audio.tobytes())
+            return buf.getvalue()
+        except Exception as e:
+            logger.error("Kokoro synthesis error: %s", e)
+            return None
