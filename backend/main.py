@@ -48,9 +48,31 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Shared singletons for speech-to-text and text-to-speech to conserve memory
+# Shared singletons for speech-to-text, text-to-speech, and live diagram state
 shared_stt = FasterWhisperSTT(model_size=WHISPER_MODEL, compute_type=WHISPER_COMPUTE_TYPE)
 shared_tts = KokoroTTS(voice=KOKORO_VOICE)
+shared_diagram = DiagramState()
+active_connections: set[WebSocket] = set()
+
+
+class PromptRequest(BaseModel):
+    text: Optional[str] = None
+    prompt: Optional[str] = None
+
+
+async def broadcast_diagram_to_all(diagram_dict: Optional[dict] = None) -> None:
+    """Pushes latest diagram state over WebSocket to all connected clients."""
+    if diagram_dict is None:
+        diagram_dict = shared_diagram.to_dict()
+    payload = json.dumps({"type": "diagram_update", "diagram": diagram_dict})
+    disconnected = set()
+    for ws in list(active_connections):
+        try:
+            await ws.send_text(payload)
+        except Exception:
+            disconnected.add(ws)
+    for ws in disconnected:
+        active_connections.discard(ws)
 
 
 @app.get("/health")
@@ -72,21 +94,91 @@ async def health_check():
     }
 
 
+@app.get("/api/diagram")
+async def get_diagram_endpoint():
+    """Returns current live diagram state."""
+    return {
+        "status": "ok",
+        "diagram": shared_diagram.to_dict(),
+    }
+
+
+@app.post("/api/reset")
+async def reset_diagram_endpoint():
+    """Resets the live diagram state and notifies any connected WebSocket clients."""
+    shared_diagram.reset_diagram()
+    await broadcast_diagram_to_all(shared_diagram.to_dict())
+    return {
+        "status": "ok",
+        "message": "Diagram reset successfully.",
+        "diagram": shared_diagram.to_dict(),
+    }
+
+
+@app.post("/api/prompt")
+async def prompt_endpoint(req: PromptRequest):
+    """
+    HTTP companion endpoint for submitting prompt text.
+    Provides a resilient fallback if WebSocket is reconnecting or unavailable.
+    Mutates live diagram state, broadcasts updates, and returns the agent reply.
+    """
+    user_text = (req.text or req.prompt or "").strip()
+    if not user_text:
+        return {
+            "status": "error",
+            "message": "Empty prompt provided.",
+            "reply": "Please provide an architecture prompt or update.",
+            "diagram": shared_diagram.to_dict(),
+            "audio": None,
+        }
+
+    agent = OllamaAgent(host=OLLAMA_HOST, model=OLLAMA_MODEL)
+    try:
+        def sync_diagram_callback() -> None:
+            asyncio.create_task(broadcast_diagram_to_all(shared_diagram.to_dict()))
+
+        agent_reply = await agent.chat(
+            user_text=user_text,
+            diagram=shared_diagram,
+            on_diagram_change=sync_diagram_callback,
+        )
+    except Exception as err:
+        logger.error("HTTP prompt processing error: %s", err)
+        agent_reply = "I had trouble processing that request with the local language model."
+
+    await broadcast_diagram_to_all(shared_diagram.to_dict())
+
+    b64_audio = None
+    try:
+        wav_bytes = await asyncio.to_thread(shared_tts.synthesize_wav, agent_reply)
+        if wav_bytes:
+            b64_audio = base64.b64encode(wav_bytes).decode("ascii")
+    except Exception as err:
+        logger.warning("TTS generation skipped for HTTP prompt: %s", err)
+
+    return {
+        "status": "ok",
+        "reply": agent_reply,
+        "diagram": shared_diagram.to_dict(),
+        "audio": b64_audio,
+    }
+
+
 @app.websocket("/ws/voice")
 async def websocket_voice_endpoint(websocket: WebSocket):
     """
     WebSocket endpoint handling real-time audio and diagram interaction.
     Accepts:
       - Binary messages: Raw 16kHz mono 16-bit PCM audio chunks
-      - Text/JSON messages: Control commands (e.g., {"type": "text_query", "text": "..."})
+      - Text/JSON messages: Control commands (e.g., {"type": "text", "text": "..."})
     Sends:
       - JSON events: status, transcript, diagram_update, agent_reply, audio
     """
     await websocket.accept()
-    logger.info("WebSocket connection established with client.")
+    active_connections.add(websocket)
+    logger.info("WebSocket connection established with client. Total clients: %d", len(active_connections))
 
-    # Per-session instances
-    diagram = DiagramState()
+    # Per-session voice & agent state
     vad = VADBuffer(silence_threshold_sec=VAD_SILENCE_THRESHOLD_SEC)
     agent = OllamaAgent(host=OLLAMA_HOST, model=OLLAMA_MODEL)
 
@@ -94,33 +186,25 @@ async def websocket_voice_endpoint(websocket: WebSocket):
     await websocket.send_text(
         json.dumps({
             "type": "diagram_update",
-            "diagram": diagram.to_dict(),
+            "diagram": shared_diagram.to_dict(),
         })
     )
     await websocket.send_text(
         json.dumps({
             "type": "status",
-            "state": "listening",
+            "state": "idle",
         })
     )
 
     async def broadcast_diagram() -> None:
-        """Pushes latest diagram state over WebSocket to the frontend."""
-        try:
-            await websocket.send_text(
-                json.dumps({
-                    "type": "diagram_update",
-                    "diagram": diagram.to_dict(),
-                })
-            )
-        except Exception as err:
-            logger.error("Failed to broadcast diagram update: %s", err)
+        """Pushes latest diagram state over WebSocket to all connected clients."""
+        await broadcast_diagram_to_all(shared_diagram.to_dict())
 
     async def process_utterance(text: str) -> None:
         """Processes transcribed or typed text through Ollama and TTS."""
         clean_text = text.strip()
         if not clean_text:
-            await websocket.send_text(json.dumps({"type": "status", "state": "listening"}))
+            await websocket.send_text(json.dumps({"type": "status", "state": "idle"}))
             return
 
         has_spoken_audio = False
@@ -141,7 +225,7 @@ async def websocket_voice_endpoint(websocket: WebSocket):
             try:
                 agent_reply = await agent.chat(
                     user_text=clean_text,
-                    diagram=diagram,
+                    diagram=shared_diagram,
                     on_diagram_change=sync_diagram_callback,
                 )
             except Exception as err:
@@ -193,13 +277,13 @@ async def websocket_voice_endpoint(websocket: WebSocket):
             except Exception:
                 pass
         finally:
-            # If no audio is scheduled for playback, guarantee return to listening state
+            # If no audio is scheduled for playback, return to idle state
             try:
                 if not has_spoken_audio:
                     await websocket.send_text(
                         json.dumps({
                             "type": "status",
-                            "state": "listening",
+                            "state": "idle",
                         })
                     )
             except Exception:
@@ -238,32 +322,44 @@ async def websocket_voice_endpoint(websocket: WebSocket):
                         await process_utterance(transcribed_text)
                     else:
                         await websocket.send_text(
-                            json.dumps({"type": "status", "state": "listening"})
+                            json.dumps({"type": "status", "state": "idle"})
                         )
 
             elif "text" in message and message["text"]:
-                try:
-                    payload = json.loads(message["text"])
-                    msg_type = payload.get("type", "")
+                raw_text = message["text"].strip()
+                if not raw_text:
+                    continue
 
-                    if msg_type == "ping":
-                        await websocket.send_text(json.dumps({"type": "pong"}))
-                    elif msg_type == "reset":
-                        diagram.reset_diagram()
-                        vad.reset()
-                        agent.reset()
-                        await broadcast_diagram()
-                        await websocket.send_text(
-                            json.dumps({
-                                "type": "status",
-                                "state": "listening",
-                                "message": "Diagram reset successfully.",
-                            })
-                        )
-                    elif msg_type == "get_diagram":
-                        await broadcast_diagram()
-                    elif msg_type == "text_query":
-                        user_text = payload.get("text", "")
+                try:
+                    payload = json.loads(raw_text)
+                except json.JSONDecodeError:
+                    payload = {"type": "text", "text": raw_text}
+
+                if not isinstance(payload, dict):
+                    payload = {"type": "text", "text": str(payload)}
+
+                msg_type = payload.get("type", "")
+
+                if msg_type == "ping":
+                    await websocket.send_text(json.dumps({"type": "pong"}))
+                elif msg_type == "reset":
+                    shared_diagram.reset_diagram()
+                    vad.reset()
+                    agent.reset()
+                    await broadcast_diagram()
+                    await websocket.send_text(
+                        json.dumps({
+                            "type": "status",
+                            "state": "idle",
+                            "message": "Diagram reset successfully.",
+                        })
+                    )
+                elif msg_type == "get_diagram":
+                    await broadcast_diagram()
+                elif msg_type in ("text", "text_query", "prompt"):
+                    user_text = payload.get("text") or payload.get("prompt") or ""
+                    user_text = str(user_text).strip()
+                    if user_text:
                         await websocket.send_text(
                             json.dumps({
                                 "type": "transcript",
@@ -272,13 +368,17 @@ async def websocket_voice_endpoint(websocket: WebSocket):
                             })
                         )
                         await process_utterance(user_text)
-                except json.JSONDecodeError:
-                    logger.warning("Received invalid JSON message from client.")
+                    else:
+                        await websocket.send_text(
+                            json.dumps({"type": "status", "state": "idle"})
+                        )
 
     except WebSocketDisconnect:
         logger.info("Client disconnected from WebSocket.")
     except Exception as e:
         logger.error("Unhandled error in WebSocket session: %s", e)
+    finally:
+        active_connections.discard(websocket)
         try:
             await websocket.close()
         except Exception:

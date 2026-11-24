@@ -31,7 +31,7 @@ logging.basicConfig(level=logging.INFO)
 # Configuration defaults via environment variables
 WHISPER_MODEL = os.getenv("WHISPER_MODEL", "distil-small.en")
 WHISPER_COMPUTE_TYPE = os.getenv("WHISPER_COMPUTE_TYPE", "int8")
-OLLAMA_HOST = os.getenv("OLLAMA_HOST", "http://localhost:11434")
+OLLAMA_HOST = os.getenv("OLLAMA_HOST") or os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen2.5:7b")
 VAD_SILENCE_THRESHOLD_SEC = float(os.getenv("VAD_SILENCE_THRESHOLD_SEC", "1.2"))
 KOKORO_VOICE = os.getenv("KOKORO_VOICE", "af_heart")
@@ -49,6 +49,7 @@ class VADBuffer:
         self.sample_rate = SAMPLE_RATE
         self.chunk_size = 512  # Silero VAD standard chunk size for 16kHz
         self.vad_model = None
+        self._noise_floor = 0.002
         self._init_vad()
 
         # Buffer state
@@ -83,14 +84,19 @@ class VADBuffer:
             try:
                 import torch
                 tensor = torch.from_numpy(frame_float32).float()
+                if tensor.ndim == 1:
+                    tensor = tensor.unsqueeze(0)
                 prob = self.vad_model(tensor, self.sample_rate).item()
-                return prob > 0.5
-            except Exception:
-                pass
+                return prob > 0.4
+            except Exception as e:
+                logger.debug("Silero VAD inference error: %s", e)
 
-        # Adaptive RMS energy fallback
-        rms = np.sqrt(np.mean(frame_float32 ** 2) + 1e-9)
-        return rms > 0.015
+        # Adaptive RMS energy fallback with noise floor tracking
+        rms = float(np.sqrt(np.mean(frame_float32 ** 2) + 1e-9))
+        if rms < self._noise_floor * 1.5:
+            self._noise_floor = 0.95 * self._noise_floor + 0.05 * rms
+        threshold = max(0.004, self._noise_floor * 2.0)
+        return rms > threshold
 
     def push_audio_chunk(self, chunk_bytes: bytes) -> Optional[np.ndarray]:
         """
@@ -124,8 +130,8 @@ class VADBuffer:
                     if self._silence_start_time is None:
                         self._silence_start_time = now
                     if now - self._silence_start_time >= self.silence_threshold_sec:
-                        # Speech pause threshold met - extract complete segment
-                        min_frames = int(0.3 * self.sample_rate / self.chunk_size)
+                        # Speech pause threshold met - extract complete segment (at least ~250ms of audio)
+                        min_frames = int(0.25 * self.sample_rate / self.chunk_size)
                         if len(self._speech_frames) >= min_frames:
                             completed_utterance = np.concatenate(self._speech_frames)
                         self._is_speaking = False
@@ -174,8 +180,7 @@ class FasterWhisperSTT:
                 audio,
                 language="en",
                 beam_size=5,
-                vad_filter=True,
-                vad_parameters=dict(min_silence_duration_ms=500),
+                vad_filter=False,  # Audio has already been segmented and validated by VADBuffer
             )
             text = " ".join([seg.text.strip() for seg in segments]).strip()
             return text
@@ -203,7 +208,7 @@ class OllamaAgent:
     )
 
     def __init__(self, host: str = OLLAMA_HOST, model: str = OLLAMA_MODEL) -> None:
-        self.host = (os.getenv("OLLAMA_HOST") or host).rstrip("/")
+        self.host = (os.getenv("OLLAMA_HOST") or os.getenv("OLLAMA_BASE_URL") or host).rstrip("/")
         self.model = os.getenv("OLLAMA_MODEL") or model
         self.conversation_history: List[Dict[str, Any]] = [
             {"role": "system", "content": self.SYSTEM_PROMPT}
@@ -274,7 +279,12 @@ class OllamaAgent:
                 err_msg = f"Model '{self.model}' was not found in Ollama. Please run: ollama pull {self.model}"
                 logger.error(err_msg)
                 return err_msg
-            logger.error("Ollama HTTP %d error: %s", e.response.status_code, e.response.text)
+            resp_text = e.response.text
+            if "unable to allocate CUDA" in resp_text or "out of memory" in resp_text.lower():
+                err_msg = f"Ollama GPU memory exhausted loading '{self.model}'. Consider switching OLLAMA_MODEL to a lighter model (e.g. 'llama3.2:3b')."
+                logger.error(err_msg)
+                return err_msg
+            logger.error("Ollama HTTP %d error: %s", e.response.status_code, resp_text)
             return f"Ollama error: HTTP {e.response.status_code}. Check if model '{self.model}' is available."
         except (httpx.ConnectError, httpx.ConnectTimeout) as e:
             err_msg = f"Cannot reach Ollama at {self.host}. Please ensure Ollama is running ('ollama serve')."

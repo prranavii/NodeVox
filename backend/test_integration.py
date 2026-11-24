@@ -97,8 +97,15 @@ def test_vad_buffer():
 
 
 def test_fastapi_and_websocket():
-    import asyncio
-    from backend.main import health_check
+    from backend.main import (
+        health_check,
+        get_diagram_endpoint,
+        reset_diagram_endpoint,
+        prompt_endpoint,
+        PromptRequest,
+        shared_diagram,
+        OllamaAgent,
+    )
     from backend.diagram_state import DiagramState
 
     class MockWebSocket:
@@ -113,43 +120,75 @@ def test_fastapi_and_websocket():
             self.sent_messages.append(json.loads(text))
 
     def run_coro(coro):
-        try:
-            coro.send(None)
-        except StopIteration as e:
-            return e.value
+        result = None
+        while True:
+            try:
+                sub = coro.send(result)
+                if hasattr(sub, "send"):
+                    result = run_coro(sub)
+                else:
+                    result = sub
+            except StopIteration as e:
+                return e.value
 
-    # 1. Test /health route
-    health_data = run_coro(health_check())
-    assert health_data["status"] == "ok"
-    assert health_data["app"] == "NodeVox"
-    assert "whisper_model" in health_data["config"]
-    assert "ollama_model" in health_data["config"]
-    assert "vad_silence_threshold_sec" in health_data["config"]
-    assert "ollama" in health_data
-    assert "reachable" in health_data["ollama"]
-    assert "model" in health_data["ollama"]
+    # 1. Test /health route with mock Ollama check_health
+    orig_check_health = OllamaAgent.check_health
+    async def mock_check_health(self):
+        return {
+            "reachable": True,
+            "host": "http://localhost:11434",
+            "model": "qwen2.5:7b",
+            "model_installed": True,
+            "available_models": ["qwen2.5:7b"],
+        }
+    OllamaAgent.check_health = mock_check_health
 
-    # 2. Test mock websocket message passing
-    mock_ws = MockWebSocket()
-    run_coro(mock_ws.accept())
-    assert mock_ws.accepted is True
-    
-    # Test serialization of diagram state to client
-    diagram = DiagramState()
-    diagram.add_or_update_node("frontend", "React Client", "client")
-    diagram.connect_nodes("frontend", "api", "HTTP")
-    
-    run_coro(mock_ws.send_text(json.dumps({
-        "type": "diagram_update",
-        "diagram": diagram.to_dict()
-    })))
-    
-    assert len(mock_ws.sent_messages) == 1
-    msg = mock_ws.sent_messages[0]
-    assert msg["type"] == "diagram_update"
-    assert len(msg["diagram"]["nodes"]) == 2
-    assert len(msg["diagram"]["edges"]) == 1
-    print("[PASS] FastAPI health check and WebSocket messaging protocol verified.", flush=True)
+    try:
+        health_data = run_coro(health_check())
+        assert health_data["status"] == "ok"
+        assert health_data["app"] == "NodeVox"
+        assert "whisper_model" in health_data["config"]
+        assert "ollama_model" in health_data["config"]
+        assert "vad_silence_threshold_sec" in health_data["config"]
+        assert "ollama" in health_data
+        assert health_data["ollama"]["reachable"] is True
+
+        # 2. Test HTTP fallback endpoints: /api/diagram, /api/reset, /api/prompt
+        diag_res = run_coro(get_diagram_endpoint())
+        assert diag_res["status"] == "ok"
+        assert "diagram" in diag_res
+
+        reset_res = run_coro(reset_diagram_endpoint())
+        assert reset_res["status"] == "ok"
+        assert len(reset_res["diagram"]["nodes"]) == 0
+
+        # Empty prompt handling
+        empty_res = run_coro(prompt_endpoint(PromptRequest(text="")))
+        assert empty_res["status"] == "error"
+
+        # 3. Test mock websocket message passing
+        mock_ws = MockWebSocket()
+        run_coro(mock_ws.accept())
+        assert mock_ws.accepted is True
+
+        diagram = DiagramState()
+        diagram.add_or_update_node("frontend", "React Client", "client")
+        diagram.connect_nodes("frontend", "api", "HTTP")
+
+        run_coro(mock_ws.send_text(json.dumps({
+            "type": "diagram_update",
+            "diagram": diagram.to_dict()
+        })))
+
+        assert len(mock_ws.sent_messages) == 1
+        msg = mock_ws.sent_messages[0]
+        assert msg["type"] == "diagram_update"
+        assert len(msg["diagram"]["nodes"]) == 2
+        assert len(msg["diagram"]["edges"]) == 1
+    finally:
+        OllamaAgent.check_health = orig_check_health
+
+    print("[PASS] FastAPI health check, HTTP API endpoints, and WebSocket messaging verified.", flush=True)
 
 
 if __name__ == "__main__":

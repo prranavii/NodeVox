@@ -102,11 +102,31 @@ const getWsBackendUrl = (): string => {
     return meta.env.VITE_WS_URL;
   }
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const hostname = window.location.hostname || '127.0.0.1';
+  const hostname = window.location.hostname && window.location.hostname !== '' ? window.location.hostname : '127.0.0.1';
   return `${protocol}//${hostname}:8000/ws/voice`;
 };
 
+const getHttpBackendUrl = (): string => {
+  const meta = import.meta as unknown as { env?: { VITE_API_URL?: string; VITE_WS_URL?: string } };
+  if (meta.env?.VITE_API_URL) {
+    return meta.env.VITE_API_URL.replace(/\/+$/, '');
+  }
+  if (meta.env?.VITE_WS_URL) {
+    try {
+      const parsed = new URL(meta.env.VITE_WS_URL);
+      const httpProto = parsed.protocol === 'wss:' ? 'https:' : 'http:';
+      return `${httpProto}//${parsed.host}`;
+    } catch {
+      // fallback
+    }
+  }
+  const protocol = window.location.protocol === 'https:' ? 'https:' : 'http:';
+  const hostname = window.location.hostname && window.location.hostname !== '' ? window.location.hostname : '127.0.0.1';
+  return `${protocol}//${hostname}:8000`;
+};
+
 const WS_BACKEND_URL = getWsBackendUrl();
+const HTTP_BACKEND_URL = getHttpBackendUrl();
 
 function DiagramCanvas() {
   const [nodes, setNodes, onNodesChange] = useNodesState<Node>([]);
@@ -114,8 +134,11 @@ function DiagramCanvas() {
   const { fitView } = useReactFlow();
 
   const [wsStatus, setWsStatus] = useState<'connecting' | 'connected' | 'disconnected'>('disconnected');
-  const [agentState, setAgentState] = useState<'listening' | 'thinking' | 'speaking'>('listening');
+  const [wsNotice, setWsNotice] = useState<string | null>(null);
+  const [agentState, setAgentState] = useState<'idle' | 'listening' | 'thinking' | 'speaking'>('idle');
   const [isMicActive, setIsMicActive] = useState<boolean>(false);
+  const [micError, setMicError] = useState<string | null>(null);
+  const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [transcript, setTranscript] = useState<string>('');
   const [agentReply, setAgentReply] = useState<string>('Ready to diagram. Speak or type your architecture.');
   const [manualText, setManualText] = useState<string>('');
@@ -151,13 +174,14 @@ function DiagramCanvas() {
       playbackContextRef.current = null;
     }
     isPlayingAudio.current = false;
+    setAgentState('idle');
   }, []);
 
   // Process and play incoming audio buffers sequentially
   const playNextAudio = useCallback(async () => {
     if (audioPlayQueue.current.length === 0) {
       isPlayingAudio.current = false;
-      setAgentState('listening');
+      setAgentState('idle');
       return;
     }
 
@@ -166,8 +190,9 @@ function DiagramCanvas() {
     const arrayBuffer = audioPlayQueue.current.shift()!;
 
     try {
+      const AudioCtxClass = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       if (!playbackContextRef.current || playbackContextRef.current.state === 'closed') {
-        playbackContextRef.current = new (window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext)();
+        playbackContextRef.current = new AudioCtxClass();
       }
       const ctx = playbackContextRef.current;
       if (ctx.state === 'suspended') {
@@ -189,6 +214,11 @@ function DiagramCanvas() {
   }, []);
 
   const queueAudioForPlayback = useCallback((base64Wav: string) => {
+    // If mic is actively streaming, don't play back TTS over user's active microphone session
+    if (isMicActive) {
+      console.log('Skipping audio playback because microphone is currently active.');
+      return;
+    }
     try {
       const binaryString = window.atob(base64Wav);
       const len = binaryString.length;
@@ -202,9 +232,9 @@ function DiagramCanvas() {
       }
     } catch (err) {
       console.error('Failed to parse incoming audio payload:', err);
-      setAgentState('listening');
+      setAgentState('idle');
     }
-  }, [playNextAudio]);
+  }, [isMicActive, playNextAudio]);
 
   // Apply automatic Dagre layout
   const applyLayout = useCallback(
@@ -219,48 +249,66 @@ function DiagramCanvas() {
     [fitView, setNodes, setEdges]
   );
 
-  // Connect to WebSocket backend
+  // Converts diagram payload dictionary to React Flow nodes/edges and applies layout
+  const updateDiagramFromData = useCallback(
+    (diagramData?: { nodes?: any[]; edges?: any[] }) => {
+      if (!diagramData) return;
+      const rawNodes: Node[] = (diagramData.nodes || []).map((n: { id: string; data: ArchitectureNodeData }) => ({
+        id: n.id,
+        type: 'default',
+        data: {
+          label: n.data?.label || n.id,
+          category: n.data?.category || 'service',
+          metadata: n.data?.metadata || {},
+        },
+        position: { x: 0, y: 0 },
+      }));
+
+      const rawEdges: Edge[] = (diagramData.edges || []).map((e: { id: string; source: string; target: string; label?: string }) => ({
+        id: e.id,
+        source: e.source,
+        target: e.target,
+        label: e.label || '',
+        animated: true,
+        style: { stroke: '#38bdf8', strokeWidth: 2 },
+      }));
+
+      applyLayout(rawNodes, rawEdges);
+    },
+    [applyLayout]
+  );
+
+  // Connect to WebSocket backend with clean reconnection
   useEffect(() => {
-    let reconnectTimeout: ReturnType<typeof setTimeout>;
+    let reconnectTimeout: ReturnType<typeof setTimeout> | null = null;
+    let isCleanedUp = false;
 
     const connectWebSocket = () => {
+      if (isCleanedUp) return;
       setWsStatus('connecting');
       const ws = new WebSocket(WS_BACKEND_URL);
       wsRef.current = ws;
 
       ws.onopen = () => {
+        if (isCleanedUp) {
+          ws.close();
+          return;
+        }
         setWsStatus('connected');
-        console.log('Connected to NodeVox backend WebSocket.');
+        setWsNotice(null);
+        console.log('Connected to NodeVox backend WebSocket at', WS_BACKEND_URL);
       };
 
       ws.onmessage = (event) => {
         try {
           const data = JSON.parse(event.data);
           if (data.type === 'diagram_update') {
-            const rawNodes: Node[] = (data.diagram?.nodes || []).map((n: { id: string; data: ArchitectureNodeData }) => ({
-              id: n.id,
-              type: 'default',
-              data: {
-                label: n.data?.label || n.id,
-                category: n.data?.category || 'service',
-                metadata: n.data?.metadata || {},
-              },
-              position: { x: 0, y: 0 },
-            }));
-
-            const rawEdges: Edge[] = (data.diagram?.edges || []).map((e: { id: string; source: string; target: string; label?: string }) => ({
-              id: e.id,
-              source: e.source,
-              target: e.target,
-              label: e.label || '',
-              animated: true,
-              style: { stroke: '#38bdf8', strokeWidth: 2 },
-            }));
-
-            applyLayout(rawNodes, rawEdges);
+            updateDiagramFromData(data.diagram);
           } else if (data.type === 'status') {
-            if (data.state) {
+            if (data.state === 'thinking' || data.state === 'speaking') {
               setAgentState(data.state);
+            } else {
+              setAgentState('idle');
             }
           } else if (data.type === 'transcript') {
             if (data.text) {
@@ -269,13 +317,15 @@ function DiagramCanvas() {
           } else if (data.type === 'agent_reply') {
             if (data.text) {
               setAgentReply(data.text);
+              setIsSubmitting(false);
             }
           } else if (data.type === 'audio') {
             if (data.data) {
               queueAudioForPlayback(data.data);
             }
           } else if (data.type === 'error') {
-            setAgentState('listening');
+            setAgentState('idle');
+            setIsSubmitting(false);
             if (data.message) {
               setAgentReply(`Notice: ${data.message}`);
             }
@@ -286,33 +336,48 @@ function DiagramCanvas() {
       };
 
       ws.onclose = () => {
+        if (isCleanedUp) return;
         setWsStatus('disconnected');
-        setAgentState('listening');
+        setAgentState('idle');
+        setIsSubmitting(false);
         stopAudioPlayback();
+        setWsNotice(`Backend unreachable at ${WS_BACKEND_URL}. Reconnecting in 3s (HTTP prompt fallback available).`);
+        if (reconnectTimeout) {
+          clearTimeout(reconnectTimeout);
+        }
         reconnectTimeout = setTimeout(connectWebSocket, 3000);
       };
 
       ws.onerror = () => {
-        setWsStatus('disconnected');
-        setAgentState('listening');
-        stopAudioPlayback();
-        ws.close();
+        // onclose is fired automatically by browser to handle disconnect and scheduled reconnect
       };
     };
 
     connectWebSocket();
 
     return () => {
-      clearTimeout(reconnectTimeout);
+      isCleanedUp = true;
+      if (reconnectTimeout) {
+        clearTimeout(reconnectTimeout);
+      }
       if (wsRef.current) {
         wsRef.current.close();
       }
     };
-  }, [applyLayout, queueAudioForPlayback, stopAudioPlayback]);
+  }, [queueAudioForPlayback, stopAudioPlayback, updateDiagramFromData]);
 
   // Start microphone streaming (16kHz mono 16-bit PCM)
   const startMicrophone = async () => {
     stopAudioPlayback();
+    setMicError(null);
+
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      const msg = 'Microphone API (getUserMedia) not supported in this browser or context. Please use localhost or HTTPS.';
+      setMicError(msg);
+      setAgentReply(msg);
+      return;
+    }
+
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
@@ -324,10 +389,15 @@ function DiagramCanvas() {
       });
       audioStreamRef.current = stream;
 
-      const audioCtx = new (window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext)({
+      const AudioCtxClass = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const audioCtx = new AudioCtxClass({
         sampleRate: 16000,
       });
       audioContextRef.current = audioCtx;
+
+      if (audioCtx.state === 'suspended') {
+        await audioCtx.resume();
+      }
 
       const source = audioCtx.createMediaStreamSource(stream);
       audioInputRef.current = source;
@@ -337,8 +407,19 @@ function DiagramCanvas() {
       processorRef.current = processor;
 
       processor.onaudioprocess = (e) => {
-        if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
         const inputData = e.inputBuffer.getChannelData(0);
+
+        // Detect user speech energy to avoid overlapping TTS playback
+        let sumSquares = 0;
+        for (let i = 0; i < inputData.length; i++) {
+          sumSquares += inputData[i] * inputData[i];
+        }
+        const rms = Math.sqrt(sumSquares / inputData.length);
+        if (rms > 0.02 && isPlayingAudio.current) {
+          stopAudioPlayback();
+        }
+
+        if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
 
         // Convert float32 [-1.0, 1.0] to int16 PCM [-32768, 32767]
         const pcm16 = new Int16Array(inputData.length);
@@ -353,28 +434,55 @@ function DiagramCanvas() {
       source.connect(processor);
       processor.connect(audioCtx.destination);
       setIsMicActive(true);
-    } catch (err) {
+      setMicError(null);
+    } catch (err: unknown) {
       console.error('Microphone capture error:', err);
-      alert('Unable to access microphone. Please ensure microphone permissions are granted.');
+      setIsMicActive(false);
+
+      let msg = 'Failed to access microphone.';
+      if (err instanceof DOMException) {
+        if (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError') {
+          msg = 'Microphone permission denied. Please allow microphone access in your browser.';
+        } else if (err.name === 'NotFoundError' || err.name === 'DevicesNotFoundError') {
+          msg = 'No microphone device was found on this system.';
+        } else if (err.name === 'NotReadableError' || err.name === 'TrackStartError') {
+          msg = 'Microphone is already in use by another application.';
+        } else {
+          msg = `Microphone error (${err.name}): ${err.message}`;
+        }
+      } else if (err instanceof Error) {
+        msg = `Microphone error: ${err.message}`;
+      }
+
+      setMicError(msg);
+      setAgentReply(msg);
     }
   };
 
   // Stop microphone streaming
   const stopMicrophone = () => {
     if (processorRef.current) {
-      processorRef.current.disconnect();
+      try {
+        processorRef.current.disconnect();
+      } catch {}
       processorRef.current = null;
     }
     if (audioInputRef.current) {
-      audioInputRef.current.disconnect();
+      try {
+        audioInputRef.current.disconnect();
+      } catch {}
       audioInputRef.current = null;
     }
     if (audioStreamRef.current) {
-      audioStreamRef.current.getTracks().forEach((track) => track.stop());
+      try {
+        audioStreamRef.current.getTracks().forEach((track) => track.stop());
+      } catch {}
       audioStreamRef.current = null;
     }
     if (audioContextRef.current) {
-      audioContextRef.current.close();
+      try {
+        audioContextRef.current.close();
+      } catch {}
       audioContextRef.current = null;
     }
     setIsMicActive(false);
@@ -388,14 +496,23 @@ function DiagramCanvas() {
     }
   };
 
-  // Reset diagram
-  const handleResetDiagram = () => {
+  // Reset diagram via WebSocket or HTTP fallback
+  const handleResetDiagram = async () => {
     stopAudioPlayback();
+    setTranscript('');
+    setAgentReply('Diagram reset. Start describing a system.');
+    setAgentState('idle');
+    setNodes([]);
+    setEdges([]);
+
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       wsRef.current.send(JSON.stringify({ type: 'reset' }));
-      setTranscript('');
-      setAgentReply('Diagram reset. Start describing a system.');
-      setAgentState('listening');
+    } else {
+      try {
+        await fetch(`${HTTP_BACKEND_URL}/api/reset`, { method: 'POST' });
+      } catch (err) {
+        console.warn('HTTP reset fallback failed:', err);
+      }
     }
   };
 
@@ -427,15 +544,80 @@ function DiagramCanvas() {
     setTimeout(() => setCopied(false), 2000);
   };
 
-  // Submit text fallback query
-  const handleSendText = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!manualText.trim() || !wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
-    stopAudioPlayback();
-    wsRef.current.send(JSON.stringify({ type: 'text_query', text: manualText.trim() }));
-    setTranscript(manualText.trim());
+  // Submit typed prompt query (WebSocket with HTTP fallback)
+  const handleSendText = async (e?: React.FormEvent) => {
+    if (e) {
+      e.preventDefault();
+    }
+    const query = manualText.trim();
+    if (!query || isSubmitting) return;
+
+    // Immediately clear input, display prompt under "You Said", and update status to thinking
     setManualText('');
+    setTranscript(query);
+    setAgentState('thinking');
+    setIsSubmitting(true);
+    setMicError(null);
+    stopAudioPlayback();
+
+    // 1. Try sending over WebSocket if open
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      try {
+        wsRef.current.send(JSON.stringify({ type: 'text', text: query }));
+        return;
+      } catch (err) {
+        console.warn('WebSocket send failed, falling back to HTTP /api/prompt:', err);
+      }
+    }
+
+    // 2. HTTP Fallback endpoint if WebSocket is reconnecting or unavailable
+    try {
+      const response = await fetch(`${HTTP_BACKEND_URL}/api/prompt`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ text: query }),
+      });
+
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status}: ${response.statusText}`);
+      }
+
+      const result = await response.json();
+      if (result.diagram) {
+        updateDiagramFromData(result.diagram);
+      }
+      if (result.reply) {
+        setAgentReply(result.reply);
+      }
+      if (result.audio) {
+        queueAudioForPlayback(result.audio);
+      } else {
+        setAgentState('idle');
+      }
+    } catch (err) {
+      console.error('Prompt submission error:', err);
+      setAgentReply('Could not connect to backend. Please verify backend server is running.');
+      setAgentState('idle');
+    } finally {
+      setIsSubmitting(false);
+    }
   };
+
+  // Compute accurate status indicator: never show Listening unless mic is active
+  const displayState = useMemo(() => {
+    if (agentState === 'thinking') {
+      return { label: 'Thinking...', class: 'thinking' };
+    }
+    if (agentState === 'speaking') {
+      return { label: 'Speaking', class: 'speaking' };
+    }
+    if (isMicActive) {
+      return { label: 'Listening', class: 'listening' };
+    }
+    return { label: 'Ready', class: 'ready' };
+  }, [agentState, isMicActive]);
 
   return (
     <div className="nodevox-app">
@@ -451,24 +633,37 @@ function DiagramCanvas() {
 
         {/* Status Hub */}
         <div className="header-status-hub">
-          <div className={`status-pill ${agentState}`}>
+          <div className={`status-pill ${displayState.class}`}>
             <span className="pulsing-dot" />
-            <span>
-              {agentState === 'listening' && 'Listening'}
-              {agentState === 'thinking' && 'Thinking...'}
-              {agentState === 'speaking' && 'Speaking'}
-            </span>
+            <span>{displayState.label}</span>
           </div>
 
           <div
-            className="status-pill"
+            className={`status-pill ws-${wsStatus}`}
             style={{
-              borderColor: wsStatus === 'connected' ? 'rgba(52, 211, 153, 0.4)' : 'rgba(239, 68, 68, 0.4)',
-              color: wsStatus === 'connected' ? '#34d399' : '#f87171',
+              borderColor:
+                wsStatus === 'connected'
+                  ? 'rgba(52, 211, 153, 0.4)'
+                  : wsStatus === 'connecting'
+                  ? 'rgba(251, 191, 36, 0.4)'
+                  : 'rgba(239, 68, 68, 0.4)',
+              color:
+                wsStatus === 'connected'
+                  ? '#34d399'
+                  : wsStatus === 'connecting'
+                  ? '#fbbf24'
+                  : '#f87171',
               fontSize: '0.75rem',
             }}
+            title={
+              wsStatus === 'connected'
+                ? `Connected to ${WS_BACKEND_URL}`
+                : wsStatus === 'connecting'
+                ? `Connecting to ${WS_BACKEND_URL}...`
+                : `Disconnected from ${WS_BACKEND_URL} (Auto-reconnecting)`
+            }
           >
-            ● {wsStatus === 'connected' ? 'Connected' : 'Connecting...'}
+            ● {wsStatus === 'connected' ? 'Connected' : wsStatus === 'connecting' ? 'Connecting...' : 'Disconnected'}
           </div>
         </div>
 
@@ -477,10 +672,10 @@ function DiagramCanvas() {
           <button
             onClick={toggleMic}
             className={`action-btn mic-btn ${isMicActive ? 'active' : ''}`}
-            title={isMicActive ? 'Mute Microphone' : 'Start Spoken Input'}
+            title={isMicActive ? 'Stop Microphone Capture' : 'Start Microphone Voice Capture'}
           >
             {isMicActive ? <Mic size={16} /> : <MicOff size={16} />}
-            <span>{isMicActive ? 'Mic Active' : 'Start Mic'}</span>
+            <span>{isMicActive ? 'Stop Mic' : 'Start Mic'}</span>
           </button>
 
           <button onClick={() => applyLayout(nodes, edges)} className="action-btn" title="Re-arrange diagram layout">
@@ -552,18 +747,49 @@ function DiagramCanvas() {
             </div>
           </div>
 
-          {/* Text Query Fallback */}
+          {/* Notice banner for WS disconnection or Mic error */}
+          {wsNotice && wsStatus === 'disconnected' && (
+            <div className="hud-notice ws-notice">
+              <span>{wsNotice}</span>
+            </div>
+          )}
+          {micError && (
+            <div className="hud-notice mic-notice">
+              <span>{micError}</span>
+            </div>
+          )}
+
+          {/* Text Query Input & Send button */}
           <form className="hud-input-row" onSubmit={handleSendText}>
             <input
               type="text"
               value={manualText}
               onChange={(e) => setManualText(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.shiftKey) {
+                  e.preventDefault();
+                  handleSendText();
+                }
+              }}
               placeholder="Or type system updates: 'Add a Redis cache between API and Database'..."
               className="hud-text-input"
+              disabled={isSubmitting}
             />
-            <button type="submit" className="action-btn" style={{ padding: '6px 14px' }}>
+            <button
+              type="submit"
+              className="action-btn send-btn"
+              disabled={!manualText.trim() || isSubmitting}
+              title={
+                isSubmitting
+                  ? 'Processing request...'
+                  : !manualText.trim()
+                  ? 'Type a prompt to send'
+                  : 'Send prompt (Enter)'
+              }
+              style={{ padding: '6px 14px' }}
+            >
               <Send size={14} />
-              <span>Send</span>
+              <span>{isSubmitting ? 'Sending...' : 'Send'}</span>
             </button>
           </form>
         </div>
