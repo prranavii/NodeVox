@@ -336,6 +336,7 @@ function DiagramCanvas() {
   });
 
   const handleLaunchStudio = (initialPrompt?: string) => {
+    unlockAudioContext();
     setViewMode('studio');
     try {
       localStorage.setItem('nodevox_view_mode', 'studio');
@@ -356,6 +357,7 @@ function DiagramCanvas() {
   const recentTypedPromptRef = useRef<string>('');
   const recentTypedTimeRef = useRef<number>(0);
   const lastMicStopTimeRef = useRef<number>(0);
+  const lastTurnModalityRef = useRef<'voice' | 'text'>('voice');
 
   const wsRef = useRef<WebSocket | null>(null);
   const audioContextRef = useRef<AudioContext | null>(null);
@@ -376,6 +378,23 @@ function DiagramCanvas() {
   const playbackContextRef = useRef<AudioContext | null>(null);
   const currentSourceNodeRef = useRef<AudioBufferSourceNode | null>(null);
   const currentAudioElementRef = useRef<HTMLAudioElement | null>(null);
+
+  // Pre-emptively unlock and resume AudioContext on user gestures (e.g. Start Mic, Send)
+  const unlockAudioContext = useCallback(() => {
+    try {
+      const AudioCtxClass =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      if (!playbackContextRef.current || playbackContextRef.current.state === 'closed') {
+        playbackContextRef.current = new AudioCtxClass();
+      }
+      if (playbackContextRef.current.state === 'suspended') {
+        playbackContextRef.current.resume().catch(() => {});
+      }
+    } catch (e) {
+      console.debug('AudioContext unlock notice:', e);
+    }
+  }, []);
 
   const scrollToBottom = useCallback((smooth = true) => {
     if (messagesEndRef.current) {
@@ -955,6 +974,7 @@ function DiagramCanvas() {
             }
 
             // 3. Deduplicate: Never create duplicate identical user messages consecutively
+            lastTurnModalityRef.current = 'voice';
             setMessages((prev) => {
               const lastMsg = prev[prev.length - 1];
               if (lastMsg && lastMsg.role === 'user' && lastMsg.text.trim().toLowerCase() === textClean.toLowerCase()) {
@@ -974,6 +994,10 @@ function DiagramCanvas() {
             setTranscript(textClean);
           } else if (data.type === 'agent_reply') {
             clearThinkingTimeout();
+            const turnModality: 'voice' | 'text' =
+              data.input_mode === 'voice' || data.input_mode === 'text'
+                ? data.input_mode
+                : lastTurnModalityRef.current;
             if (data.text) {
               const friendlyReply = cleanAssistantReply(data.text);
               setAgentReply(friendlyReply);
@@ -984,14 +1008,21 @@ function DiagramCanvas() {
                   id: `assistant-${Date.now()}`,
                   role: 'assistant',
                   text: friendlyReply,
+                  source: turnModality === 'voice' ? 'voice' : 'typed',
                   timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
                 },
               ]);
             }
+            if (turnModality === 'text') {
+              setAgentState(isMicActive ? 'listening' : 'idle');
+            }
           } else if (data.type === 'audio') {
             clearThinkingTimeout();
             if (data.data) {
-              if (isVoiceRepliesEnabledRef.current) {
+              const isVoiceTurn =
+                data.input_mode === 'voice' ||
+                (data.input_mode !== 'text' && lastTurnModalityRef.current === 'voice');
+              if (isVoiceRepliesEnabledRef.current && isVoiceTurn) {
                 queueAudioForPlayback(data.data);
               }
               setMessages((prev) => {
@@ -1063,6 +1094,8 @@ function DiagramCanvas() {
 
   // Start microphone streaming (16kHz mono 16-bit PCM with linear interpolation downsampling)
   const startMicrophone = async () => {
+    unlockAudioContext();
+    lastTurnModalityRef.current = 'voice';
     clearThinkingTimeout();
     stopAudioPlayback();
     setMicError(null);
@@ -1210,6 +1243,7 @@ function DiagramCanvas() {
   };
 
   const toggleMic = () => {
+    unlockAudioContext();
     if (isMicActive) {
       stopMicrophone();
     } else {
@@ -1277,6 +1311,9 @@ function DiagramCanvas() {
     const query = manualText.trim();
     if (!query || isSubmitting) return;
 
+    unlockAudioContext();
+    lastTurnModalityRef.current = 'text';
+
     // Immediately clear input, display prompt under "You Said", and update status to thinking
     setManualText('');
     setTranscript(query);
@@ -1300,7 +1337,7 @@ function DiagramCanvas() {
     // 1. Try sending over WebSocket if open
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       try {
-        wsRef.current.send(JSON.stringify({ type: 'text', text: query, canvas_id: activeCanvasIdRef.current }));
+        wsRef.current.send(JSON.stringify({ type: 'text', text: query, canvas_id: activeCanvasIdRef.current, input_mode: 'text' }));
         return;
       } catch (err) {
         console.warn('WebSocket send failed, falling back to HTTP /api/prompt:', err);
@@ -1314,7 +1351,7 @@ function DiagramCanvas() {
         headers: {
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ text: query, canvas_id: activeCanvasIdRef.current }),
+        body: JSON.stringify({ text: query, canvas_id: activeCanvasIdRef.current, input_mode: 'text' }),
       });
 
       if (!response.ok) {
@@ -1334,20 +1371,14 @@ function DiagramCanvas() {
             id: `assistant-${Date.now()}`,
             role: 'assistant',
             text: friendlyReply,
+            source: 'typed',
             audioBase64: result.audio,
             timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
           },
         ]);
       }
-      if (result.audio) {
-        if (isVoiceRepliesEnabledRef.current) {
-          queueAudioForPlayback(result.audio);
-        } else {
-          setAgentState('idle');
-        }
-      } else {
-        setAgentState('idle');
-      }
+      // For typed text turn, do NOT auto-play audio! Keep state idle
+      setAgentState('idle');
     } catch (err) {
       console.error('Prompt submission error:', err);
       const errMsg = 'Could not connect to backend. Please verify backend server is running.';
@@ -1373,7 +1404,7 @@ function DiagramCanvas() {
       return { label: 'Thinking...', class: 'thinking' };
     }
     if (agentState === 'speaking') {
-      return { label: 'Speaking', class: 'speaking' };
+      return { label: 'Speaking...', class: 'speaking' };
     }
     if (isMicActive) {
       return { label: 'Listening', class: 'listening' };
@@ -1763,7 +1794,7 @@ function DiagramCanvas() {
 
             {/* Scrollable Messages Thread */}
             <div className="chat-messages-container">
-              {messages.map((msg) => {
+              {messages.map((msg, idx) => {
                 const isUser = msg.role === 'user';
                 return (
                   <div
@@ -1786,10 +1817,30 @@ function DiagramCanvas() {
                           <>
                             <Bot size={13} className="msg-author-icon" />
                             <span>NodeVox</span>
+                            {agentState === 'speaking' && idx === messages.length - 1 && (
+                              <span
+                                className="speaking-tag"
+                                style={{
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: 4,
+                                  fontSize: '0.68rem',
+                                  color: '#7C3AED',
+                                  background: '#F5F3FF',
+                                  border: '1px solid #DDD6FE',
+                                  padding: '1px 6px',
+                                  borderRadius: 12,
+                                  fontWeight: 600,
+                                }}
+                              >
+                                <Volume2 size={11} />
+                                Speaking...
+                              </span>
+                            )}
                             <button
                               onClick={() => handleReplayMessage(msg)}
                               className="msg-speaker-icon-btn"
-                              title="Replay spoken response"
+                              title="Speak or replay response aloud"
                             >
                               <Volume2 size={12} />
                             </button>
@@ -1803,15 +1854,15 @@ function DiagramCanvas() {
                       <p>{msg.text}</p>
                     </div>
 
-                    {msg.audioBase64 && (
+                    {!isUser && (
                       <div className="msg-audio-bar">
                         <button
                           onClick={() => handleReplayMessage(msg)}
                           className="msg-replay-btn"
-                          title="Replay spoken voice"
+                          title="Speak or replay response aloud"
                         >
                           <Volume2 size={13} />
-                          <span>Replay Audio</span>
+                          <span>{msg.audioBase64 ? 'Replay Audio' : 'Speak Aloud'}</span>
                         </button>
                       </div>
                     )}

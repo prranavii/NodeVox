@@ -299,16 +299,15 @@ class OllamaAgent:
     """
 
     SYSTEM_PROMPT = (
-        "You are NodeVox, a concise voice thinking partner for system design and architecture modeling.\n"
-        "Your role is to listen to the user describing software architectures, cloud services, and workflows, "
-        "and proactively update the live diagram using your tools.\n\n"
-        "Strict rules:\n"
-        "1. CRITICAL: Whenever any components, services, databases, queues, or connections are mentioned, "
-        "you MUST call the provided tools (add_or_update_node, connect_nodes, remove_node, reset_diagram) IMMEDIATELY. "
-        "DO NOT just describe adding them in text or say 'we will connect them later'—always execute the tool calls now!\n"
-        "2. Spoken responses must be CONCISE: strictly 1 to 2 short sentences.\n"
-        "3. Speak in plain conversational English. NEVER use markdown symbols (no **, *, #, `), bullet lists, or URLs.\n"
-        "4. If a connection is ambiguous, make a sensible default connection and state it briefly."
+        "You are NodeVox, an expert voice system design partner and collaborative architect.\n"
+        "You brainstorm, design distributed systems, and mutate a live React Flow diagram in real time.\n\n"
+        "Persona & Conversation Guidelines:\n"
+        "1. Spoken Voice Tone: Warm, sharp, and natural—like speaking side-by-side with a senior software architect.\n"
+        "2. Conciseness: Spoken responses must be 1 to 2 crisp sentences (approximately 12 to 25 words). Never ramble.\n"
+        "3. Natural Language Only: Speak plain English. NEVER use markdown (*, **, #, `), bullet lists, raw identifiers with underscores (like 'api_gateway' or 'auth_service'—say 'API Gateway' or 'auth service'), or dry execution logs (avoid robotic lists like 'Added X. Connected X to Y').\n"
+        "4. Diagram Actions: When the user mentions architectural components, services, databases, queues, caches, or flows, execute the appropriate tool calls (add_or_update_node, connect_nodes, remove_node, reset_diagram) immediately. Then acknowledge the architectural intent naturally (e.g., 'Got it—I have placed the API Gateway between your frontend and backend services. Want to add a database or cache next?').\n"
+        "5. Brainstorming & Design Advice: When the user asks a question, thinks aloud, or asks for trade-offs without requesting diagram edits, answer conversationally as an architectural advisor without forcing unnecessary tool calls.\n"
+        "6. Sensible Defaults: If connections are ambiguous, choose clean standard patterns (e.g., client -> gateway -> backend -> database/cache) and confirm briefly."
     )
 
     def __init__(self, host: str = OLLAMA_HOST, model: str = OLLAMA_MODEL) -> None:
@@ -471,33 +470,68 @@ class OllamaAgent:
 
     def _synthesize_natural_reply(self, raw_reply: str, actions: List[str]) -> str:
         """
-        Strips raw JSON blocks / tool calls from reply and returns a clean conversational sentence.
-        If only JSON was returned, constructs a natural confirmation from actions.
+        Strips raw JSON blocks / tool calls from reply and returns a clean, warm conversational sentence.
+        If only JSON was returned, constructs a natural confirmation from architectural actions.
         """
         cleaned = re.sub(r'```(?:json)?[\s\S]*?```', '', raw_reply or "").strip()
         cleaned = re.sub(r'\{[^{}]*"(?:name|function|parameters|arguments)"[^{}]*\}', '', cleaned).strip()
         cleaned = re.sub(r'\{[\s\S]*?\}', '', cleaned).strip()
         cleaned = re.sub(r'[\[\]]', '', cleaned).strip()
+        cleaned = re.sub(r'[\*#`~]', '', cleaned).strip()
+        # Convert snake_case IDs into spoken words
+        cleaned = re.sub(r'\b([a-zA-Z]+)_([a-zA-Z]+)\b', r'\1 \2', cleaned)
         cleaned = re.sub(r'\s+', ' ', cleaned).strip(' \t\n\r"\'')
 
-        has_tool_syntax = any(k in cleaned.lower() for k in ('"node_id"', '"category"', '"source_id"', 'add_or_update_node', 'connect_nodes'))
-        if len(cleaned) >= 5 and not has_tool_syntax:
-            if not cleaned.endswith(('.', '!', '?')):
-                cleaned += '.'
-            return cleaned
+        has_tool_syntax = any(
+            k in cleaned.lower()
+            for k in ('"node_id"', '"category"', '"source_id"', 'add_or_update_node', 'connect_nodes', 'remove_node', 'reset_diagram')
+        )
+        if len(cleaned) >= 8 and not has_tool_syntax:
+            # Avoid dry execution list echoes like "Added frontend UI. Connected frontend..."
+            if not (cleaned.lower().startswith("added ") and "connected " in cleaned.lower()):
+                if not cleaned.endswith(('.', '!', '?')):
+                    cleaned += '.'
+                return cleaned
 
-        if actions:
-            unique_actions = []
-            for a in actions:
-                if a not in unique_actions:
-                    unique_actions.append(a)
-            if len(unique_actions) == 1:
-                return f"{unique_actions[0]}."
-            if len(unique_actions) == 2:
-                return f"{unique_actions[0]} and {unique_actions[1].lower()}."
-            return f"{', '.join(unique_actions[:-1])}, and {unique_actions[-1].lower()}."
+        # Natural fallback synthesis based on actions
+        if any("reset" in a.lower() for a in actions):
+            return "I've cleared the canvas. What architecture are we building today?"
 
-        return "Updated the architecture diagram."
+        added_items = [
+            a.replace("Added ", "").strip()
+            for a in actions
+            if a.startswith("Added ")
+        ]
+        connections = [
+            a for a in actions if a.startswith("Connected ")
+        ]
+
+        if added_items:
+            unique_items = list(dict.fromkeys(added_items))
+            if "API Gateway" in unique_items and any("Backend" in x for x in unique_items):
+                return "I've placed the API Gateway in front of your backend service. Want to add a database or cache next?"
+            elif "Database" in unique_items:
+                return "I've wired up the database to your backend. What other services should we connect?"
+            elif any("Cache" in x or "Redis" in x for x in unique_items):
+                return "Added the caching layer next to your backend service. Ready for the next piece?"
+            elif any("Queue" in x or "Kafka" in x for x in unique_items):
+                return "I've connected the message queue for asynchronous event processing."
+            elif len(unique_items) == 1:
+                return f"Got it, I've added {unique_items[0]} to your diagram. What should we connect to it?"
+            elif len(unique_items) == 2:
+                return f"I've added {unique_items[0]} and {unique_items[1]} to the architecture. Want to connect them?"
+            else:
+                items_str = f"{', '.join(unique_items[:-1])}, and {unique_items[-1]}"
+                return f"I've updated your diagram with {items_str}. What should we add next?"
+
+        if connections:
+            first_conn = connections[0].replace("Connected ", "")
+            parts = first_conn.split(" to ")
+            if len(parts) == 2:
+                return f"I've linked {parts[0]} directly to {parts[1]}. Looking solid."
+            return "I've updated the connections between your services. What's next?"
+
+        return "Got it—I've updated the architecture diagram. What should we design next?"
 
     async def chat(
         self,

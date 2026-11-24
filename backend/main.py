@@ -75,6 +75,7 @@ class PromptRequest(BaseModel):
     text: Optional[str] = None
     prompt: Optional[str] = None
     canvas_id: Optional[str] = None
+    input_mode: Optional[str] = "text"
 
 
 class CanvasSyncRequest(BaseModel):
@@ -182,6 +183,7 @@ async def prompt_endpoint(req: PromptRequest):
     HTTP companion endpoint for submitting prompt text.
     Provides a resilient fallback if WebSocket is reconnecting or unavailable.
     Mutates live diagram state, broadcasts updates, and returns the agent reply.
+    Respects modality: audio is only generated/auto-played if input_mode == 'voice'.
     """
     global active_canvas_id
     cid = req.canvas_id or active_canvas_id
@@ -189,6 +191,7 @@ async def prompt_endpoint(req: PromptRequest):
     diagram = get_or_create_canvas(cid)
     shared_diagram.load_from_dict(diagram.to_dict())
 
+    input_mode = (req.input_mode or "text").strip().lower()
     user_text = (req.text or req.prompt or "").strip()
     if not user_text:
         return {
@@ -198,6 +201,8 @@ async def prompt_endpoint(req: PromptRequest):
             "canvas_id": cid,
             "diagram": diagram.to_dict(),
             "audio": None,
+            "input_mode": input_mode,
+            "auto_play": False,
         }
 
     agent = OllamaAgent(host=OLLAMA_HOST, model=OLLAMA_MODEL)
@@ -219,22 +224,25 @@ async def prompt_endpoint(req: PromptRequest):
     await broadcast_diagram_to_all(diagram.to_dict(), canvas_id=cid)
 
     b64_audio = None
-    try:
+    if input_mode == "voice":
         try:
-            asyncio.get_running_loop()
-            wav_bytes = await asyncio.to_thread(shared_tts.synthesize_wav, agent_reply)
-        except RuntimeError:
-            wav_bytes = shared_tts.synthesize_wav(agent_reply)
-        if wav_bytes:
-            b64_audio = base64.b64encode(wav_bytes).decode("ascii")
-    except Exception as err:
-        logger.warning("TTS generation skipped for HTTP prompt: %s", err)
+            try:
+                asyncio.get_running_loop()
+                wav_bytes = await asyncio.to_thread(shared_tts.synthesize_wav, agent_reply)
+            except RuntimeError:
+                wav_bytes = shared_tts.synthesize_wav(agent_reply)
+            if wav_bytes:
+                b64_audio = base64.b64encode(wav_bytes).decode("ascii")
+        except Exception as err:
+            logger.warning("TTS generation skipped for HTTP voice prompt: %s", err)
 
     return {
         "status": "ok",
         "reply": agent_reply,
         "diagram": shared_diagram.to_dict(),
         "audio": b64_audio,
+        "input_mode": input_mode,
+        "auto_play": (input_mode == "voice" and b64_audio is not None),
     }
 
 
@@ -342,11 +350,12 @@ async def websocket_voice_endpoint(websocket: WebSocket):
         c_diag = get_or_create_canvas(session_canvas_id)
         await broadcast_diagram_to_all(c_diag.to_dict(), canvas_id=session_canvas_id)
 
-    async def process_utterance(text: str) -> None:
-        """Processes transcribed or typed text through Ollama and TTS."""
+    async def process_utterance(text: str, input_mode: str = "voice") -> None:
+        """Processes transcribed (voice) or typed (text) utterance through Ollama and Kokoro TTS."""
         clean_text = text.strip()
         if not clean_text:
-            await websocket.send_text(json.dumps({"type": "status", "state": "idle"}))
+            target_state = "listening" if is_mic_active else "idle"
+            await websocket.send_text(json.dumps({"type": "status", "state": target_state, "status": target_state}))
             return
 
         has_spoken_audio = False
@@ -356,6 +365,7 @@ async def websocket_voice_endpoint(websocket: WebSocket):
                 json.dumps({
                     "type": "status",
                     "state": "thinking",
+                    "status": "thinking",
                 })
             )
 
@@ -384,44 +394,52 @@ async def websocket_voice_endpoint(websocket: WebSocket):
             c_diag.load_from_dict(shared_diagram.to_dict())
             await broadcast_diagram()
 
-            # 3. Send spoken text reply to client
+            # 3. Send text reply with explicit input_mode indicator
             await websocket.send_text(
                 json.dumps({
                     "type": "agent_reply",
                     "text": agent_reply,
+                    "input_mode": input_mode,
                 })
             )
 
-            # 4. Synthesize spoken reply with Kokoro TTS (in background thread)
-            try:
+            # 4. Modality-Matched Audio Generation:
+            # ONLY generate and stream spoken audio if the user used Voice input!
+            # For typed text input, return text immediately without auto-playing speech.
+            if input_mode == "voice":
                 try:
-                    asyncio.get_running_loop()
-                    wav_bytes = await asyncio.to_thread(shared_tts.synthesize_wav, agent_reply)
-                except RuntimeError:
-                    wav_bytes = shared_tts.synthesize_wav(agent_reply)
-                if wav_bytes:
-                    b64_audio = base64.b64encode(wav_bytes).decode("ascii")
-                    logger.info("Delivering TTS audio (%d bytes WAV) over WebSocket to client", len(wav_bytes))
-                    await websocket.send_text(
-                        json.dumps({
-                            "type": "status",
-                            "state": "speaking",
-                        })
-                    )
-                    await websocket.send_text(
-                        json.dumps({
-                            "type": "audio",
-                            "data": b64_audio,
-                            "format": "wav",
-                            "sample_rate": 24000,
-                        })
-                    )
-                    has_spoken_audio = True
-                else:
-                    logger.info("TTS returned empty audio bytes for reply: '%s'", agent_reply[:60])
-            except Exception as err:
-                import traceback
-                logger.warning("TTS generation skipped: %s\n%s", err, traceback.format_exc())
+                    try:
+                        asyncio.get_running_loop()
+                        wav_bytes = await asyncio.to_thread(shared_tts.synthesize_wav, agent_reply)
+                    except RuntimeError:
+                        wav_bytes = shared_tts.synthesize_wav(agent_reply)
+                    if wav_bytes:
+                        b64_audio = base64.b64encode(wav_bytes).decode("ascii")
+                        logger.info("Delivering voice turn TTS audio (%d bytes WAV) over WebSocket", len(wav_bytes))
+                        await websocket.send_text(
+                            json.dumps({
+                                "type": "status",
+                                "state": "speaking",
+                                "status": "speaking",
+                            })
+                        )
+                        await websocket.send_text(
+                            json.dumps({
+                                "type": "audio",
+                                "data": b64_audio,
+                                "format": "wav",
+                                "sample_rate": 24000,
+                                "input_mode": "voice",
+                            })
+                        )
+                        has_spoken_audio = True
+                    else:
+                        logger.info("TTS returned empty audio bytes for reply: '%s'", agent_reply[:60])
+                except Exception as err:
+                    import traceback
+                    logger.warning("TTS generation skipped: %s\n%s", err, traceback.format_exc())
+            else:
+                logger.info("Text turn completed for prompt: '%s' (skipping auto-play TTS)", clean_text[:40])
 
         except Exception as unhandled_err:
             logger.error("Unhandled error processing utterance: %s", unhandled_err)
@@ -522,7 +540,7 @@ async def websocket_voice_endpoint(websocket: WebSocket):
                                 "is_final": True,
                             })
                         )
-                        await process_utterance(clean_transcribed)
+                        await process_utterance(clean_transcribed, input_mode="voice")
                     else:
                         logger.info(
                             "faster-whisper returned empty transcript (duration: %.2fs).",
@@ -633,7 +651,7 @@ async def websocket_voice_endpoint(websocket: WebSocket):
                                     "is_final": True,
                                 })
                             )
-                            await process_utterance(clean_transcribed)
+                            await process_utterance(clean_transcribed, input_mode="voice")
                         else:
                             await websocket.send_text(
                                 json.dumps({
@@ -665,7 +683,7 @@ async def websocket_voice_endpoint(websocket: WebSocket):
                     if user_text:
                         # Real typed prompt - do NOT emit a fake 'transcript' event.
                         # The client already displays this in the chat history.
-                        await process_utterance(user_text)
+                        await process_utterance(user_text, input_mode="text")
                     else:
                         await websocket.send_text(
                             json.dumps({"type": "status", "state": "idle"})
