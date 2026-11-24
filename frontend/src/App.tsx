@@ -1698,11 +1698,11 @@ function DiagramCanvas() {
             proOptions={{ hideAttribution: true }}
           >
             <Background color="#CBD5E1" gap={24} size={1.2} variant={BackgroundVariant.Dots} style={{ backgroundColor: '#FAF9F6' }} />
-            <Controls position="bottom-left" />
+            <Controls position="bottom-left" showInteractive={false} />
             <MiniMap
               position="bottom-left"
               nodeColor={(n) => {
-                const cat = ((n.data?.category as string) || 'service').toLowerCase();
+                const cat = ((n.data?.category as string) || (n.data?.type as string) || 'service').toLowerCase();
                 if (cat === 'database') return '#10B981';
                 if (cat === 'cache') return '#F59E0B';
                 if (cat === 'queue') return '#F97316';
@@ -1721,7 +1721,7 @@ function DiagramCanvas() {
                 background: '#FFFFFF',
                 border: '1px solid #E5E7EB',
                 borderRadius: 10,
-                marginBottom: 144,
+                marginBottom: 120,
                 boxShadow: '0 4px 16px rgba(17, 19, 21, 0.06)',
               }}
             />

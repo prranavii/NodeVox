@@ -11,6 +11,7 @@ import {
   Copy,
   Check,
   ArrowRight,
+  ArrowDown,
   ChevronDown,
   ChevronRight,
   Terminal,
@@ -33,13 +34,19 @@ interface LandingPageProps {
   canvasesCount?: number;
 }
 
+interface PreviewTierItem {
+  node: { id: string; label: string; type: string; desc: string; icon: string };
+  connectorToNext?: string;
+}
+
 interface PreviewScenario {
   id: string;
   title: string;
   prompt: string;
   assistantReply: string;
-  nodes: { id: string; label: string; type: string; desc: string; icon: string }[];
-  connections: { from: string; to: string; label: string }[];
+  tier1: PreviewTierItem[];
+  branchLabel?: string;
+  tier2?: PreviewTierItem[];
   metrics: { apiCost: string; privacy: string; slmVram: string; latency: string };
 }
 
@@ -49,18 +56,15 @@ const PREVIEW_SCENARIOS: PreviewScenario[] = [
     title: 'API Gateway, Redis & Postgres',
     prompt: 'Connect API Gateway to Backend Service with Redis cache and PostgreSQL',
     assistantReply: 'Added API Gateway and Backend Service. Attached Redis Cache for fast lookups and PostgreSQL for persistent storage.',
-    nodes: [
-      { id: 'client', label: 'Web Client', type: 'client', desc: 'React Web SPA', icon: 'client' },
-      { id: 'gw', label: 'API Gateway', type: 'gateway', desc: 'Rate limiting & Routing', icon: 'gateway' },
-      { id: 'api', label: 'Backend API', type: 'service', desc: 'Business Logic Core', icon: 'service' },
-      { id: 'cache', label: 'Redis Cache', type: 'cache', desc: 'In-Memory Key/Value', icon: 'cache' },
-      { id: 'db', label: 'PostgreSQL', type: 'database', desc: 'Primary ACID Storage', icon: 'database' },
+    tier1: [
+      { node: { id: 'client', label: 'Web Client', type: 'client', desc: 'React Web SPA', icon: 'client' }, connectorToNext: 'HTTPS' },
+      { node: { id: 'gw', label: 'API Gateway', type: 'gateway', desc: 'Rate limiting & Routing', icon: 'gateway' }, connectorToNext: 'gRPC' },
+      { node: { id: 'api', label: 'Backend API', type: 'service', desc: 'Business Logic Core', icon: 'service' } },
     ],
-    connections: [
-      { from: 'Web Client', to: 'API Gateway', label: 'HTTPS' },
-      { from: 'API Gateway', to: 'Backend API', label: 'gRPC' },
-      { from: 'Backend API', to: 'Redis Cache', label: 'TCP/Cache' },
-      { from: 'Backend API', to: 'PostgreSQL', label: 'Connection Pool' },
+    branchLabel: 'Attached Caching & Persistence',
+    tier2: [
+      { node: { id: 'cache', label: 'Redis Cache', type: 'cache', desc: 'In-Memory Key/Value', icon: 'cache' }, connectorToNext: 'Connection Pool' },
+      { node: { id: 'db', label: 'PostgreSQL', type: 'database', desc: 'Primary ACID Storage', icon: 'database' } },
     ],
     metrics: { apiCost: '$0', privacy: '100% Offline', slmVram: '1.4 GB', latency: '210 ms' },
   },
@@ -69,16 +73,14 @@ const PREVIEW_SCENARIOS: PreviewScenario[] = [
     title: 'Order Service & Kafka Queue',
     prompt: 'Add Kafka message queue between Order Service and Notification Worker',
     assistantReply: 'Configured Kafka event bus. Wired Order Service publisher to Notification Worker consumer with guaranteed delivery.',
-    nodes: [
-      { id: 'order', label: 'Order Service', type: 'service', desc: 'Checkout & Cart Engine', icon: 'service' },
-      { id: 'kafka', label: 'Kafka Queue', type: 'queue', desc: 'Distributed Event Log', icon: 'queue' },
-      { id: 'worker', label: 'Notification Worker', type: 'service', desc: 'Async Email/SMS Dispatch', icon: 'service' },
-      { id: 'analytics', label: 'Analytics DB', type: 'database', desc: 'Clickstream Storage', icon: 'database' },
+    tier1: [
+      { node: { id: 'order', label: 'Order Service', type: 'service', desc: 'Checkout & Cart Engine', icon: 'service' }, connectorToNext: 'Produce Event' },
+      { node: { id: 'kafka', label: 'Kafka Queue', type: 'queue', desc: 'Distributed Event Log', icon: 'queue' }, connectorToNext: 'Consume' },
+      { node: { id: 'worker', label: 'Notification Worker', type: 'service', desc: 'Async Email/SMS Dispatch', icon: 'service' } },
     ],
-    connections: [
-      { from: 'Order Service', to: 'Kafka Queue', label: 'Produce Event' },
-      { from: 'Kafka Queue', to: 'Notification Worker', label: 'Consume' },
-      { from: 'Kafka Queue', to: 'Analytics DB', label: 'CDC Stream' },
+    branchLabel: 'Real-Time Streaming & Storage',
+    tier2: [
+      { node: { id: 'analytics', label: 'Analytics DB', type: 'database', desc: 'Clickstream & CDC Storage', icon: 'database' } },
     ],
     metrics: { apiCost: '$0', privacy: '100% Offline', slmVram: '1.5 GB', latency: '190 ms' },
   },
@@ -87,16 +89,14 @@ const PREVIEW_SCENARIOS: PreviewScenario[] = [
     title: 'Auth & S3 Object Storage',
     prompt: 'Add Auth Service with JWT and Cloud Object Storage for user uploads',
     assistantReply: 'Added Auth Service with JWT validation and connected Cloud Object Storage for secure media uploads.',
-    nodes: [
-      { id: 'client', label: 'Mobile App', type: 'client', desc: 'Native iOS/Android App', icon: 'client' },
-      { id: 'auth', label: 'Auth Service', type: 'auth', desc: 'OAuth2 / JWT Tokens', icon: 'auth' },
-      { id: 'backend', label: 'Media Backend', type: 'service', desc: 'Transcoding & Metadata', icon: 'service' },
-      { id: 's3', label: 'Object Storage', type: 'storage', desc: 'S3-Compatible Bucket', icon: 'storage' },
+    tier1: [
+      { node: { id: 'client', label: 'Mobile App', type: 'client', desc: 'Native iOS/Android App', icon: 'client' }, connectorToNext: 'Bearer Token' },
+      { node: { id: 'auth', label: 'Auth Service', type: 'auth', desc: 'OAuth2 / JWT Tokens', icon: 'auth' } },
     ],
-    connections: [
-      { from: 'Mobile App', to: 'Auth Service', label: 'Bearer Token' },
-      { from: 'Mobile App', to: 'Media Backend', label: 'Upload Stream' },
-      { from: 'Media Backend', to: 'Object Storage', label: 'Signed PUT' },
+    branchLabel: 'Media Pipeline & Object Store',
+    tier2: [
+      { node: { id: 'backend', label: 'Media Backend', type: 'service', desc: 'Transcoding & Metadata', icon: 'service' }, connectorToNext: 'Signed PUT' },
+      { node: { id: 's3', label: 'Object Storage', type: 'storage', desc: 'S3-Compatible Bucket', icon: 'storage' } },
     ],
     metrics: { apiCost: '$0', privacy: '100% Offline', slmVram: '1.4 GB', latency: '180 ms' },
   },
@@ -519,8 +519,6 @@ start http://127.0.0.1:5173
                 <span className="metric-label">Cloud API Cost</span>
               </div>
 
-              <div className="metric-divider" />
-
               <div className="metric-box">
                 <div className="metric-num-row">
                   <span className="metric-number">{activeScenario.metrics.privacy}</span>
@@ -529,8 +527,6 @@ start http://127.0.0.1:5173
                 <span className="metric-label">Architecture Privacy</span>
               </div>
 
-              <div className="metric-divider" />
-
               <div className="metric-box">
                 <div className="metric-num-row">
                   <span className="metric-number">{activeScenario.metrics.slmVram}</span>
@@ -538,8 +534,6 @@ start http://127.0.0.1:5173
                 </div>
                 <span className="metric-label">SLM VRAM Footprint</span>
               </div>
-
-              <div className="metric-divider" />
 
               <div className="metric-box">
                 <div className="metric-num-row">
@@ -586,29 +580,63 @@ start http://127.0.0.1:5173
                 </button>
               </div>
 
-              {/* Node & Edge Mock Diagram */}
+              {/* Node & Edge Tiered Mock Diagram */}
               <div className="preview-diagram-stage">
-                <div className="diagram-nodes-row">
-                  {activeScenario.nodes.map((node, i) => (
-                    <React.Fragment key={node.id}>
-                      <div className={`stage-node-card ${node.type}`}>
-                        <div className="node-icon-bubble">{getNodeIcon(node.icon)}</div>
+                {/* Primary Ingestion & Compute Tier */}
+                <div className="diagram-tier-row">
+                  {activeScenario.tier1.map((item) => (
+                    <React.Fragment key={item.node.id}>
+                      <div className={`stage-node-card ${item.node.type}`}>
+                        <div className="node-icon-bubble">{getNodeIcon(item.node.icon)}</div>
                         <div className="node-info">
-                          <span className="node-label">{node.label}</span>
-                          <span className="node-desc">{node.desc}</span>
+                          <span className="node-label">{item.node.label}</span>
+                          <span className="node-desc">{item.node.desc}</span>
                         </div>
                       </div>
-                      {i < activeScenario.nodes.length - 1 && (
+                      {item.connectorToNext && (
                         <div className="stage-connector">
+                          <span className="connector-badge">{item.connectorToNext}</span>
                           <div className="connector-line" />
-                          <span className="connector-badge">
-                            {activeScenario.connections[i]?.label || 'connect'}
-                          </span>
                         </div>
                       )}
                     </React.Fragment>
                   ))}
                 </div>
+
+                {/* Branch Divider between Tiers */}
+                {activeScenario.tier2 && activeScenario.tier2.length > 0 && (
+                  <div className="diagram-branch-divider">
+                    <div className="branch-line" />
+                    <span className="branch-badge">
+                      <ArrowDown size={11} />
+                      <span>{activeScenario.branchLabel || 'Attached Services'}</span>
+                    </span>
+                    <div className="branch-line" />
+                  </div>
+                )}
+
+                {/* Secondary Data & Persistence Tier */}
+                {activeScenario.tier2 && activeScenario.tier2.length > 0 && (
+                  <div className="diagram-tier-row tier-secondary">
+                    {activeScenario.tier2.map((item) => (
+                      <React.Fragment key={item.node.id}>
+                        <div className={`stage-node-card ${item.node.type}`}>
+                          <div className="node-icon-bubble">{getNodeIcon(item.node.icon)}</div>
+                          <div className="node-info">
+                            <span className="node-label">{item.node.label}</span>
+                            <span className="node-desc">{item.node.desc}</span>
+                          </div>
+                        </div>
+                        {item.connectorToNext && (
+                          <div className="stage-connector">
+                            <span className="connector-badge">{item.connectorToNext}</span>
+                            <div className="connector-line" />
+                          </div>
+                        )}
+                      </React.Fragment>
+                    ))}
+                  </div>
+                )}
               </div>
 
               {/* Spoken Reply Bubble */}
