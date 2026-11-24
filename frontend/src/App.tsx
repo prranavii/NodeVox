@@ -35,6 +35,13 @@ import {
   HardDrive,
   Workflow,
   Sparkles,
+  MessageSquare,
+  Bot,
+  User,
+  Volume2,
+  RotateCcw,
+  PanelRightClose,
+  Keyboard,
 } from 'lucide-react';
 
 import { getLayoutedElements } from './layout';
@@ -130,6 +137,24 @@ const getHttpBackendUrl = (): string => {
 const WS_BACKEND_URL = getWsBackendUrl();
 const HTTP_BACKEND_URL = getHttpBackendUrl();
 
+export interface ChatMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  text: string;
+  source?: 'voice' | 'typed';
+  timestamp: string;
+  audioBase64?: string;
+}
+
+const INITIAL_MESSAGES: ChatMessage[] = [
+  {
+    id: 'welcome-message',
+    role: 'assistant',
+    text: "Hello! I'm NodeVox, your real-time voice system design partner. Speak into your microphone or type architecture updates, and I'll mutate and lay out your live diagram.",
+    timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+  },
+];
+
 function DiagramCanvas() {
   const [nodes, setNodes, onNodesChange] = useNodesState<Node>([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([]);
@@ -148,6 +173,12 @@ function DiagramCanvas() {
   const [manualText, setManualText] = useState<string>('');
   const [copied, setCopied] = useState<boolean>(false);
 
+  // Dedicated Chat Sidebar state
+  const [isChatOpen, setIsChatOpen] = useState<boolean>(true);
+  const [messages, setMessages] = useState<ChatMessage[]>(INITIAL_MESSAGES);
+  const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+
   const wsRef = useRef<WebSocket | null>(null);
   const audioContextRef = useRef<AudioContext | null>(null);
   const audioStreamRef = useRef<MediaStream | null>(null);
@@ -158,6 +189,22 @@ function DiagramCanvas() {
   const audioPlayQueue = useRef<ArrayBuffer[]>([]);
   const isPlayingAudio = useRef<boolean>(false);
   const playbackContextRef = useRef<AudioContext | null>(null);
+
+  const scrollToBottom = useCallback((smooth = true) => {
+    if (messagesEndRef.current) {
+      messagesEndRef.current.scrollIntoView({ behavior: smooth ? 'smooth' : 'auto' });
+    }
+  }, []);
+
+  useEffect(() => {
+    scrollToBottom(true);
+  }, [messages, partialTranscript, agentState, scrollToBottom]);
+
+  const handleClearChat = useCallback(() => {
+    setMessages(INITIAL_MESSAGES);
+    setTranscript('');
+    setPartialTranscript('');
+  }, []);
 
   const nodeTypes = useMemo(
     () => ({
@@ -330,6 +377,14 @@ function DiagramCanvas() {
     }
   }, [playNextAudio]);
 
+  const handleReplayAudio = useCallback(
+    (audioBase64?: string) => {
+      if (!audioBase64) return;
+      queueAudioForPlayback(audioBase64);
+    },
+    [queueAudioForPlayback]
+  );
+
   // Apply automatic Dagre layout
   const applyLayout = useCallback(
     (rawNodes: Node[], rawEdges: Edge[]) => {
@@ -419,17 +474,46 @@ function DiagramCanvas() {
             setPartialTranscript('');
             if (data.text) {
               setTranscript(data.text);
+              setMessages((prev) => [
+                ...prev,
+                {
+                  id: `voice-${Date.now()}`,
+                  role: 'user',
+                  text: data.text,
+                  source: 'voice',
+                  timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+                },
+              ]);
             }
           } else if (data.type === 'agent_reply') {
             clearThinkingTimeout();
             if (data.text) {
               setAgentReply(data.text);
               setIsSubmitting(false);
+              setMessages((prev) => [
+                ...prev,
+                {
+                  id: `assistant-${Date.now()}`,
+                  role: 'assistant',
+                  text: data.text,
+                  timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+                },
+              ]);
             }
           } else if (data.type === 'audio') {
             clearThinkingTimeout();
             if (data.data) {
               queueAudioForPlayback(data.data);
+              setMessages((prev) => {
+                const updated = [...prev];
+                for (let i = updated.length - 1; i >= 0; i--) {
+                  if (updated[i].role === 'assistant') {
+                    updated[i] = { ...updated[i], audioBase64: data.data };
+                    break;
+                  }
+                }
+                return updated;
+              });
             }
           } else if (data.type === 'error') {
             clearThinkingTimeout();
@@ -437,6 +521,15 @@ function DiagramCanvas() {
             setIsSubmitting(false);
             if (data.message) {
               setAgentReply(`Notice: ${data.message}`);
+              setMessages((prev) => [
+                ...prev,
+                {
+                  id: `err-${Date.now()}`,
+                  role: 'assistant',
+                  text: `Notice: ${data.message}`,
+                  timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+                },
+              ]);
             }
           }
         } catch (err) {
@@ -635,6 +728,7 @@ function DiagramCanvas() {
     stopAudioPlayback();
     setTranscript('');
     setPartialTranscript('');
+    setMessages(INITIAL_MESSAGES);
     setAgentReply('Diagram reset. Start describing a system.');
     setAgentState('idle');
     setNodes([]);
@@ -695,6 +789,15 @@ function DiagramCanvas() {
     setMicError(null);
     stopAudioPlayback();
 
+    const userMsg: ChatMessage = {
+      id: `user-${Date.now()}`,
+      role: 'user',
+      text: query,
+      source: 'typed',
+      timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+    };
+    setMessages((prev) => [...prev, userMsg]);
+
     // 1. Try sending over WebSocket if open
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       try {
@@ -725,6 +828,16 @@ function DiagramCanvas() {
       }
       if (result.reply) {
         setAgentReply(result.reply);
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `assistant-${Date.now()}`,
+            role: 'assistant',
+            text: result.reply,
+            audioBase64: result.audio,
+            timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+          },
+        ]);
       }
       if (result.audio) {
         queueAudioForPlayback(result.audio);
@@ -733,7 +846,17 @@ function DiagramCanvas() {
       }
     } catch (err) {
       console.error('Prompt submission error:', err);
-      setAgentReply('Could not connect to backend. Please verify backend server is running.');
+      const errMsg = 'Could not connect to backend. Please verify backend server is running.';
+      setAgentReply(errMsg);
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `err-${Date.now()}`,
+          role: 'assistant',
+          text: errMsg,
+          timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+        },
+      ]);
       setAgentState('idle');
     } finally {
       setIsSubmitting(false);
@@ -854,126 +977,271 @@ function DiagramCanvas() {
             <Trash2 size={14} />
             <span>Clear</span>
           </button>
+
+          <button
+            onClick={() => setIsChatOpen(!isChatOpen)}
+            className={`action-btn chat-toggle-btn ${isChatOpen ? 'active' : ''}`}
+            title={isChatOpen ? 'Collapse Chat Sidebar' : 'Open Chat Sidebar'}
+          >
+            <MessageSquare size={14} />
+            <span>Chat</span>
+            {messages.length > 1 && <span className="action-pill-count">{messages.length}</span>}
+          </button>
         </div>
       </header>
 
-      {/* Main Flow Canvas */}
-      <main className="canvas-container">
-        <ReactFlow
-          nodes={nodes}
-          edges={edges}
-          onNodesChange={onNodesChange}
-          onEdgesChange={onEdgesChange}
-          nodeTypes={nodeTypes}
-          fitView
-          colorMode="dark"
-          proOptions={{ hideAttribution: true }}
-        >
-          <Background color="#1e293b" gap={20} size={1.5} variant={BackgroundVariant.Dots} />
-          <Controls />
-          <MiniMap
-            nodeColor={(n) => {
-              const cat = (n.data?.category as string) || 'service';
-              if (cat === 'database') return '#34d399';
-              if (cat === 'cache') return '#fbbf24';
-              if (cat === 'queue') return '#fb923c';
-              if (cat === 'api' || cat === 'gateway') return '#a855f7';
-              return '#38bdf8';
-            }}
-            maskColor="rgba(10, 14, 23, 0.75)"
-            style={{
-              background: '#0f172a',
-              border: '1px solid rgba(255, 255, 255, 0.1)',
-              borderRadius: 8,
-            }}
-          />
-        </ReactFlow>
+      {/* Workspace Split: Flow Canvas on Left + Dedicated Chat Sidebar on Right */}
+      <div className="workspace-container">
+        {/* Main Flow Canvas */}
+        <main className="canvas-container">
+          <ReactFlow
+            nodes={nodes}
+            edges={edges}
+            onNodesChange={onNodesChange}
+            onEdgesChange={onEdgesChange}
+            nodeTypes={nodeTypes}
+            fitView
+            colorMode="dark"
+            proOptions={{ hideAttribution: true }}
+          >
+            <Background color="#1e293b" gap={20} size={1.5} variant={BackgroundVariant.Dots} />
+            <Controls position="bottom-left" />
+            <MiniMap
+              position="bottom-left"
+              nodeColor={(n) => {
+                const cat = (n.data?.category as string) || 'service';
+                if (cat === 'database') return '#34d399';
+                if (cat === 'cache') return '#fbbf24';
+                if (cat === 'queue') return '#fb923c';
+                if (cat === 'api' || cat === 'gateway') return '#a855f7';
+                return '#38bdf8';
+              }}
+              maskColor="rgba(10, 14, 23, 0.75)"
+              style={{
+                background: '#0f172a',
+                border: '1px solid rgba(255, 255, 255, 0.1)',
+                borderRadius: 8,
+                marginBottom: 44,
+              }}
+            />
+          </ReactFlow>
 
-        {/* Bottom Voice & Transcript HUD */}
-        <div className="voice-hud">
-          <div className="hud-conversation">
-            {partialTranscript && (
-              <div
-                className="hud-bubble hud-user live-partial"
-                style={{
-                  borderLeftColor: '#38bdf8',
-                  background: 'rgba(56, 189, 248, 0.08)',
-                }}
-              >
-                <span className="hud-bubble-label" style={{ display: 'flex', alignItems: 'center', gap: 6, color: '#38bdf8' }}>
-                  <span className="pulsing-dot" style={{ width: 6, height: 6, background: '#38bdf8', display: 'inline-block' }} />
-                  Listening (Live Speech)
-                </span>
-                <span className="hud-text" style={{ fontStyle: 'italic', color: '#e2e8f0' }}>
-                  "{partialTranscript}..."
-                </span>
-              </div>
-            )}
-            {transcript && (
-              <div className="hud-bubble hud-user">
-                <span className="hud-bubble-label">You Said</span>
-                <span className="hud-text">"{transcript}"</span>
-              </div>
-            )}
-            <div className="hud-bubble hud-agent">
-              <span className="hud-bubble-label">NodeVox</span>
-              <span className="hud-text">{agentReply}</span>
-            </div>
-          </div>
-
-          {/* Notice banner for WS disconnection or Mic error */}
-          {wsNotice && wsStatus === 'disconnected' && (
-            <div className="hud-notice ws-notice">
-              <span>{wsNotice}</span>
-            </div>
-          )}
-          {micError && (
-            <div className="hud-notice mic-notice">
-              <span>{micError}</span>
+          {/* Floating canvas notices for connection or mic error */}
+          {((wsNotice && wsStatus === 'disconnected') || micError) && (
+            <div className="canvas-notices-container">
+              {wsNotice && wsStatus === 'disconnected' && (
+                <div className="canvas-notice ws-notice">
+                  <span>{wsNotice}</span>
+                </div>
+              )}
+              {micError && (
+                <div className="canvas-notice mic-notice">
+                  <span>{micError}</span>
+                </div>
+              )}
             </div>
           )}
 
-          {/* Text Query Input & Send button */}
-          <form className="hud-input-row" onSubmit={handleSendText}>
-            <input
-              type="text"
-              value={manualText}
-              onChange={(e) => setManualText(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.shiftKey) {
+          {/* Collapsed Chat Floating Pill when sidebar is closed */}
+          {!isChatOpen && (
+            <button
+              onClick={() => setIsChatOpen(true)}
+              className="chat-floating-open-btn"
+              title="Open Voice Agent Chat"
+            >
+              <MessageSquare size={16} />
+              <span>Voice Agent Chat</span>
+              {messages.length > 1 && <span className="action-pill-count">{messages.length}</span>}
+            </button>
+          )}
+        </main>
+
+        {/* Dedicated Voice Agent Chat Sidebar on Right */}
+        {isChatOpen && (
+          <aside className="chat-sidebar">
+            {/* Sidebar Header */}
+            <div className="chat-sidebar-header">
+              <div className="chat-title-group">
+                <div className="chat-bot-icon">
+                  <Bot size={16} />
+                </div>
+                <div className="chat-title-text">
+                  <h3>Voice Agent Chat</h3>
+                  <span className="chat-subtitle">
+                    {displayState.label} • {messages.length} messages
+                  </span>
+                </div>
+              </div>
+              <div className="chat-header-actions">
+                <button
+                  onClick={handleClearChat}
+                  className="chat-icon-btn"
+                  title="Clear conversation history"
+                >
+                  <RotateCcw size={14} />
+                </button>
+                <button
+                  onClick={() => setIsChatOpen(false)}
+                  className="chat-icon-btn"
+                  title="Collapse sidebar"
+                >
+                  <PanelRightClose size={15} />
+                </button>
+              </div>
+            </div>
+
+            {/* Scrollable Messages Thread */}
+            <div className="chat-messages-container">
+              {messages.map((msg) => {
+                const isUser = msg.role === 'user';
+                return (
+                  <div
+                    key={msg.id}
+                    className={`chat-msg ${isUser ? 'user-msg' : 'assistant-msg'}`}
+                  >
+                    <div className="msg-header">
+                      <div className="msg-author">
+                        {isUser ? (
+                          <>
+                            <User size={13} className="msg-author-icon" />
+                            <span>You</span>
+                            {msg.source && (
+                              <span className={`source-tag ${msg.source}`}>
+                                {msg.source === 'voice' ? '🎙️ Voice' : '⌨️ Typed'}
+                              </span>
+                            )}
+                          </>
+                        ) : (
+                          <>
+                            <Bot size={13} className="msg-author-icon" />
+                            <span>NodeVox</span>
+                          </>
+                        )}
+                      </div>
+                      <span className="msg-time">{msg.timestamp}</span>
+                    </div>
+
+                    <div className="msg-body">
+                      <p>{msg.text}</p>
+                    </div>
+
+                    {msg.audioBase64 && (
+                      <div className="msg-audio-bar">
+                        <button
+                          onClick={() => handleReplayAudio(msg.audioBase64)}
+                          className="msg-replay-btn"
+                          title="Replay spoken voice"
+                        >
+                          <Volume2 size={13} />
+                          <span>Replay Audio</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+
+              {/* Live Streaming Speech Bubble (Transcribing in real-time while mic active) */}
+              {isMicActive && partialTranscript && (
+                <div className="chat-msg user-msg live-msg">
+                  <div className="msg-header">
+                    <div className="msg-author">
+                      <span className="pulsing-dot" />
+                      <span style={{ color: '#38bdf8' }}>Transcribing Live...</span>
+                      <span className="source-tag voice live-transcribing-tag">
+                        🎙️ Speaking
+                      </span>
+                    </div>
+                  </div>
+                  <div className="msg-body live-body">
+                    <p className="live-transcript-text">"{partialTranscript}..."</p>
+                  </div>
+                </div>
+              )}
+
+              {/* Thinking / Agent Processing Indicator */}
+              {(agentState === 'thinking' || isSubmitting) && (
+                <div className="chat-msg assistant-msg thinking-msg">
+                  <div className="msg-header">
+                    <div className="msg-author">
+                      <Bot size={13} className="msg-author-icon" />
+                      <span>NodeVox is updating architecture...</span>
+                    </div>
+                  </div>
+                  <div className="msg-body">
+                    <div className="typing-indicator">
+                      <span className="typing-dot" />
+                      <span className="typing-dot" />
+                      <span className="typing-dot" />
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              <div ref={messagesEndRef} style={{ height: 1 }} />
+            </div>
+
+            {/* Unified Input & Voice Controls Footer */}
+            <div className="chat-input-container">
+              <form
+                className="chat-input-form"
+                onSubmit={(e) => {
                   e.preventDefault();
                   handleSendText();
-                }
-              }}
-              placeholder={
-                isMicActive && partialTranscript
-                  ? `🎙️ ${partialTranscript}...`
-                  : isMicActive
-                  ? "Listening live... Speak your architecture, or type updates here..."
-                  : "Or type system updates: 'Add a Redis cache between API and Database'..."
-              }
-              className="hud-text-input"
-              disabled={isSubmitting}
-            />
-            <button
-              type="submit"
-              className="action-btn send-btn"
-              disabled={!manualText.trim() || isSubmitting}
-              title={
-                isSubmitting
-                  ? 'Processing request...'
-                  : !manualText.trim()
-                  ? 'Type a prompt to send'
-                  : 'Send prompt (Enter)'
-              }
-              style={{ padding: '6px 14px' }}
-            >
-              <Send size={14} />
-              <span>{isSubmitting ? 'Sending...' : 'Send'}</span>
-            </button>
-          </form>
-        </div>
-      </main>
+                }}
+              >
+                <div className="chat-input-box">
+                  <textarea
+                    ref={textareaRef}
+                    rows={1}
+                    value={manualText}
+                    onChange={(e) => setManualText(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && !e.shiftKey) {
+                        e.preventDefault();
+                        handleSendText();
+                      }
+                    }}
+                    placeholder={
+                      isMicActive && partialTranscript
+                        ? `🎙️ ${partialTranscript}...`
+                        : isMicActive
+                        ? 'Listening live... Speak architecture or type here...'
+                        : "Describe system updates (e.g., 'Add Kafka queue')... Enter to send"
+                    }
+                    className="chat-textarea"
+                    disabled={isSubmitting}
+                  />
+
+                  <div className="chat-input-actions">
+                    <button
+                      type="button"
+                      onClick={toggleMic}
+                      className={`chat-panel-mic-btn ${isMicActive ? 'active' : ''}`}
+                      title={isMicActive ? 'Stop Microphone Capture' : 'Start Microphone Voice Capture'}
+                    >
+                      {isMicActive ? <Mic size={15} /> : <MicOff size={15} />}
+                      <span>{isMicActive ? 'Stop Mic' : 'Start Mic'}</span>
+                    </button>
+
+                    <button
+                      type="submit"
+                      className="chat-panel-send-btn"
+                      disabled={!manualText.trim() || isSubmitting}
+                      title="Send message (Enter)"
+                    >
+                      <Send size={14} />
+                    </button>
+                  </div>
+                </div>
+                <div className="chat-hint">
+                  <span>Press <kbd>Enter</kbd> to send, <kbd>Shift + Enter</kbd> for newline</span>
+                </div>
+              </form>
+            </div>
+          </aside>
+        )}
+      </div>
     </div>
   );
 }
