@@ -93,7 +93,17 @@ def test_vad_buffer():
     
     assert res_silence is not None
     assert len(res_silence) > 0
-    print("[PASS] VADBuffer audio chunking and speech pause detection verified.", flush=True)
+
+    # Test explicit flush
+    vad.reset()
+    for i in range(0, len(voice_samples), 512):
+        chunk = voice_samples[i:i + 512]
+        if len(chunk) == 512:
+            vad.push_audio_chunk(chunk.tobytes())
+    flushed = vad.flush()
+    assert flushed is not None
+    assert len(flushed) > 0
+    print("[PASS] VADBuffer audio chunking, speech pause detection, and explicit flush verified.", flush=True)
 
 
 def test_fastapi_and_websocket():

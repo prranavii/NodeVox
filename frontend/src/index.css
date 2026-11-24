@@ -150,6 +150,25 @@ html, body, #root {
   opacity: 0.5;
 }
 
+/* Live mic audio level indicator */
+.mic-meter-wrapper {
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 2px;
+  height: 12px;
+  margin-left: 6px;
+  padding: 0 2px;
+}
+
+.mic-meter-bar {
+  display: inline-block;
+  width: 3px;
+  min-height: 3px;
+  background-color: var(--accent-emerald);
+  border-radius: 1px;
+  transition: height 0.08s ease;
+}
+
 .listening .pulsing-dot {
   animation: pulse-green 1.5s infinite;
 }

@@ -87,7 +87,7 @@ class VADBuffer:
                 if tensor.ndim == 1:
                     tensor = tensor.unsqueeze(0)
                 prob = self.vad_model(tensor, self.sample_rate).item()
-                return prob > 0.4
+                return prob > 0.35
             except Exception as e:
                 logger.debug("Silero VAD inference error: %s", e)
 
@@ -95,7 +95,7 @@ class VADBuffer:
         rms = float(np.sqrt(np.mean(frame_float32 ** 2) + 1e-9))
         if rms < self._noise_floor * 1.5:
             self._noise_floor = 0.95 * self._noise_floor + 0.05 * rms
-        threshold = max(0.004, self._noise_floor * 2.0)
+        threshold = max(0.003, self._noise_floor * 1.8)
         return rms > threshold
 
     def push_audio_chunk(self, chunk_bytes: bytes) -> Optional[np.ndarray]:
@@ -122,6 +122,7 @@ class VADBuffer:
                 if not self._is_speaking:
                     self._is_speaking = True
                     self._speech_frames = list(self._pre_buffer)
+                    logger.info("VAD speech start detected.")
                 self._speech_frames.append(float32_samples)
                 self._silence_start_time = None
             else:
@@ -130,10 +131,15 @@ class VADBuffer:
                     if self._silence_start_time is None:
                         self._silence_start_time = now
                     if now - self._silence_start_time >= self.silence_threshold_sec:
-                        # Speech pause threshold met - extract complete segment (at least ~250ms of audio)
-                        min_frames = int(0.25 * self.sample_rate / self.chunk_size)
+                        # Speech pause threshold met - extract complete segment (at least ~200ms of audio)
+                        min_frames = int(0.20 * self.sample_rate / self.chunk_size)
                         if len(self._speech_frames) >= min_frames:
                             completed_utterance = np.concatenate(self._speech_frames)
+                            logger.info(
+                                "VAD speech end detected (duration: %.2fs, frames: %d).",
+                                len(completed_utterance) / self.sample_rate,
+                                len(self._speech_frames),
+                            )
                         self._is_speaking = False
                         self._speech_frames = []
                         self._silence_start_time = None
@@ -142,6 +148,53 @@ class VADBuffer:
                     if len(self._pre_buffer) > self._pre_buffer_max_frames:
                         self._pre_buffer.pop(0)
 
+        return completed_utterance
+
+    def flush(self) -> Optional[np.ndarray]:
+        """
+        Immediately extracts and drains all buffered speech without waiting for silence pause threshold.
+        Used when the user explicitly stops speaking or clicks 'Stop Mic'.
+        """
+        # Drain any leftover unsegmented bytes in raw PCM buffer
+        bytes_per_frame = self.chunk_size * 2
+        while len(self._raw_pcm_buffer) >= bytes_per_frame:
+            frame_bytes = self._raw_pcm_buffer[:bytes_per_frame]
+            del self._raw_pcm_buffer[:bytes_per_frame]
+            int16_samples = np.frombuffer(frame_bytes, dtype=np.int16)
+            float32_samples = int16_samples.astype(np.float32) / 32768.0
+            if self._is_speaking:
+                self._speech_frames.append(float32_samples)
+            elif self._is_voice(float32_samples):
+                self._is_speaking = True
+                self._speech_frames = list(self._pre_buffer)
+                self._speech_frames.append(float32_samples)
+            else:
+                self._pre_buffer.append(float32_samples)
+                if len(self._pre_buffer) > self._pre_buffer_max_frames:
+                    self._pre_buffer.pop(0)
+
+        completed_utterance: Optional[np.ndarray] = None
+        frames = []
+        if self._is_speaking and self._speech_frames:
+            frames = self._speech_frames
+        elif self._pre_buffer:
+            frames = self._pre_buffer
+
+        if frames:
+            min_frames = int(0.20 * self.sample_rate / self.chunk_size)
+            if len(frames) >= min_frames:
+                completed_utterance = np.concatenate(frames)
+                logger.info(
+                    "VAD flush extracted %d audio samples (%.2fs).",
+                    len(completed_utterance),
+                    len(completed_utterance) / self.sample_rate,
+                )
+
+        self._raw_pcm_buffer.clear()
+        self._is_speaking = False
+        self._speech_frames.clear()
+        self._pre_buffer.clear()
+        self._silence_start_time = None
         return completed_utterance
 
     def reset(self) -> None:

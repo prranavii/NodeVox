@@ -137,6 +137,7 @@ function DiagramCanvas() {
   const [wsNotice, setWsNotice] = useState<string | null>(null);
   const [agentState, setAgentState] = useState<'idle' | 'listening' | 'thinking' | 'speaking'>('idle');
   const [isMicActive, setIsMicActive] = useState<boolean>(false);
+  const [micLevel, setMicLevel] = useState<number>(0);
   const [micError, setMicError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [transcript, setTranscript] = useState<string>('');
@@ -177,7 +178,7 @@ function DiagramCanvas() {
     setAgentState('idle');
   }, []);
 
-  // Process and play incoming audio buffers sequentially
+  // Process and play incoming audio buffers sequentially (AudioContext with HTMLAudioElement fallback)
   const playNextAudio = useCallback(async () => {
     if (audioPlayQueue.current.length === 0) {
       isPlayingAudio.current = false;
@@ -189,6 +190,32 @@ function DiagramCanvas() {
     setAgentState('speaking');
     const arrayBuffer = audioPlayQueue.current.shift()!;
 
+    // Resilient HTMLAudio fallback for WebSocket-received audio buffers in Chrome
+    const playViaHtmlAudio = (buf: ArrayBuffer) => {
+      try {
+        const blob = new Blob([buf], { type: 'audio/wav' });
+        const url = URL.createObjectURL(blob);
+        const audio = new Audio(url);
+        audio.onended = () => {
+          URL.revokeObjectURL(url);
+          playNextAudio();
+        };
+        audio.onerror = (e) => {
+          console.warn('HTMLAudio fallback playback error:', e);
+          URL.revokeObjectURL(url);
+          playNextAudio();
+        };
+        audio.play().catch((err) => {
+          console.warn('HTMLAudio play() was prevented by browser autoplay policy:', err);
+          URL.revokeObjectURL(url);
+          playNextAudio();
+        });
+      } catch (err) {
+        console.error('HTMLAudio fallback initialization error:', err);
+        playNextAudio();
+      }
+    };
+
     try {
       const AudioCtxClass = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       if (!playbackContextRef.current || playbackContextRef.current.state === 'closed') {
@@ -199,26 +226,36 @@ function DiagramCanvas() {
         await ctx.resume();
       }
 
-      const audioBuffer = await ctx.decodeAudioData(arrayBuffer);
-      const source = ctx.createBufferSource();
-      source.buffer = audioBuffer;
-      source.connect(ctx.destination);
-      source.onended = () => {
-        playNextAudio();
-      };
-      source.start();
+      // Preserve a slice copy because decodeAudioData neuters arrayBuffer on error/detach
+      const bufferCopy = arrayBuffer.slice(0);
+      ctx.decodeAudioData(
+        arrayBuffer,
+        (audioBuffer) => {
+          try {
+            const source = ctx.createBufferSource();
+            source.buffer = audioBuffer;
+            source.connect(ctx.destination);
+            source.onended = () => {
+              playNextAudio();
+            };
+            source.start(0);
+          } catch (sourceErr) {
+            console.warn('Web Audio source node playback failed, using HTMLAudio fallback:', sourceErr);
+            playViaHtmlAudio(bufferCopy);
+          }
+        },
+        (decodeErr) => {
+          console.warn('AudioContext decodeAudioData error, falling back to HTMLAudioElement:', decodeErr);
+          playViaHtmlAudio(bufferCopy);
+        }
+      );
     } catch (e) {
-      console.warn('Audio decoding or playback failed:', e);
-      playNextAudio();
+      console.warn('AudioContext setup error, falling back to HTMLAudioElement:', e);
+      playViaHtmlAudio(arrayBuffer);
     }
   }, []);
 
   const queueAudioForPlayback = useCallback((base64Wav: string) => {
-    // If mic is actively streaming, don't play back TTS over user's active microphone session
-    if (isMicActive) {
-      console.log('Skipping audio playback because microphone is currently active.');
-      return;
-    }
     try {
       const binaryString = window.atob(base64Wav);
       const len = binaryString.length;
@@ -234,7 +271,7 @@ function DiagramCanvas() {
       console.error('Failed to parse incoming audio payload:', err);
       setAgentState('idle');
     }
-  }, [isMicActive, playNextAudio]);
+  }, [playNextAudio]);
 
   // Apply automatic Dagre layout
   const applyLayout = useCallback(
@@ -366,7 +403,7 @@ function DiagramCanvas() {
     };
   }, [queueAudioForPlayback, stopAudioPlayback, updateDiagramFromData]);
 
-  // Start microphone streaming (16kHz mono 16-bit PCM)
+  // Start microphone streaming (16kHz mono 16-bit PCM with linear interpolation downsampling)
   const startMicrophone = async () => {
     stopAudioPlayback();
     setMicError(null);
@@ -382,49 +419,83 @@ function DiagramCanvas() {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
           channelCount: 1,
-          sampleRate: 16000,
+          sampleRate: { ideal: 16000 },
           echoCancellation: true,
           noiseSuppression: true,
+          autoGainControl: true,
         },
       });
+
+      const audioTrack = stream.getAudioTracks()[0];
+      if (!audioTrack || audioTrack.readyState !== 'live' || !audioTrack.enabled) {
+        throw new Error('Microphone audio track is not active or enabled.');
+      }
       audioStreamRef.current = stream;
 
       const AudioCtxClass = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      const audioCtx = new AudioCtxClass({
-        sampleRate: 16000,
-      });
+      const audioCtx = new AudioCtxClass();
       audioContextRef.current = audioCtx;
 
+      // Explicitly resume AudioContext inside the user interaction click turn
       if (audioCtx.state === 'suspended') {
         await audioCtx.resume();
       }
 
+      const sourceSampleRate = audioCtx.sampleRate;
+      const targetSampleRate = 16000;
+      console.log(`Mic capture active: source sampleRate=${sourceSampleRate}Hz, streaming 16000Hz mono PCM16`);
+
       const source = audioCtx.createMediaStreamSource(stream);
       audioInputRef.current = source;
 
-      // Buffer audio into 16-bit signed PCM chunks
+      // 4096 frames (~85ms at 48kHz, ~92ms at 44.1kHz, ~256ms at 16kHz)
       const processor = audioCtx.createScriptProcessor(4096, 1, 1);
       processorRef.current = processor;
 
       processor.onaudioprocess = (e) => {
         const inputData = e.inputBuffer.getChannelData(0);
 
-        // Detect user speech energy to avoid overlapping TTS playback
+        // 1. Calculate live RMS energy for UI meter
         let sumSquares = 0;
         for (let i = 0; i < inputData.length; i++) {
           sumSquares += inputData[i] * inputData[i];
         }
         const rms = Math.sqrt(sumSquares / inputData.length);
-        if (rms > 0.02 && isPlayingAudio.current) {
+        setMicLevel(Math.min(100, Math.round(rms * 450)));
+
+        // 2. If TTS is actively playing and user speaks loudly, interrupt TTS immediately
+        if (rms > 0.03 && isPlayingAudio.current) {
           stopAudioPlayback();
+        }
+
+        // Avoid streaming microphone input while TTS is playing to prevent self-echo
+        if (isPlayingAudio.current) {
+          return;
         }
 
         if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
 
-        // Convert float32 [-1.0, 1.0] to int16 PCM [-32768, 32767]
-        const pcm16 = new Int16Array(inputData.length);
-        for (let i = 0; i < inputData.length; i++) {
-          const s = Math.max(-1, Math.min(1, inputData[i]));
+        // 3. High quality downsampling from sourceSampleRate (e.g. 48kHz) to 16kHz
+        let downsampled: Float32Array;
+        if (sourceSampleRate === targetSampleRate) {
+          downsampled = inputData;
+        } else {
+          const ratio = sourceSampleRate / targetSampleRate;
+          const newLength = Math.round(inputData.length / ratio);
+          downsampled = new Float32Array(newLength);
+          for (let i = 0; i < newLength; i++) {
+            const originIdx = i * ratio;
+            const idx0 = Math.floor(originIdx);
+            const idx1 = Math.min(idx0 + 1, inputData.length - 1);
+            const frac = originIdx - idx0;
+            downsampled[i] = inputData[idx0] * (1 - frac) + inputData[idx1] * frac;
+          }
+        }
+
+        // 4. Convert downsampled float32 [-1.0, 1.0] to signed int16 PCM [-32768, 32767]
+        const pcm16 = new Int16Array(downsampled.length);
+        for (let i = 0; i < downsampled.length; i++) {
+          const s = Math.max(-1, Math.min(1, downsampled[i]));
           pcm16[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
         }
 
@@ -438,11 +509,12 @@ function DiagramCanvas() {
     } catch (err: unknown) {
       console.error('Microphone capture error:', err);
       setIsMicActive(false);
+      setMicLevel(0);
 
       let msg = 'Failed to access microphone.';
       if (err instanceof DOMException) {
         if (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError') {
-          msg = 'Microphone permission denied. Please allow microphone access in your browser.';
+          msg = 'Microphone permission denied. Please allow microphone access in your browser settings.';
         } else if (err.name === 'NotFoundError' || err.name === 'DevicesNotFoundError') {
           msg = 'No microphone device was found on this system.';
         } else if (err.name === 'NotReadableError' || err.name === 'TrackStartError') {
@@ -459,8 +531,17 @@ function DiagramCanvas() {
     }
   };
 
-  // Stop microphone streaming
+  // Stop microphone streaming and flush buffered speech to backend
   const stopMicrophone = () => {
+    // Explicitly send flush_audio over WebSocket so backend immediately transcribes remaining audio
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      try {
+        wsRef.current.send(JSON.stringify({ type: 'flush_audio' }));
+      } catch (err) {
+        console.warn('Failed to send flush_audio over WebSocket:', err);
+      }
+    }
+
     if (processorRef.current) {
       try {
         processorRef.current.disconnect();
@@ -486,6 +567,7 @@ function DiagramCanvas() {
       audioContextRef.current = null;
     }
     setIsMicActive(false);
+    setMicLevel(0);
   };
 
   const toggleMic = () => {
@@ -636,7 +718,29 @@ function DiagramCanvas() {
           <div className={`status-pill ${displayState.class}`}>
             <span className="pulsing-dot" />
             <span>{displayState.label}</span>
+            {isMicActive && (
+              <span className="mic-meter-wrapper" title={`Mic RMS Level: ${micLevel}%`}>
+                <span className="mic-meter-bar" style={{ height: `${Math.max(15, Math.min(100, micLevel * 0.7))}%` }} />
+                <span className="mic-meter-bar" style={{ height: `${Math.max(25, Math.min(100, micLevel * 1.3))}%` }} />
+                <span className="mic-meter-bar" style={{ height: `${Math.max(15, Math.min(100, micLevel * 0.9))}%` }} />
+              </span>
+            )}
           </div>
+
+          {micError && (
+            <div
+              className="status-pill error"
+              style={{
+                borderColor: 'rgba(239, 68, 68, 0.5)',
+                color: '#f87171',
+                fontSize: '0.75rem',
+                cursor: 'pointer',
+              }}
+              title={micError}
+            >
+              ⚠ Mic Issue
+            </div>
+          )}
 
           <div
             className={`status-pill ws-${wsStatus}`}

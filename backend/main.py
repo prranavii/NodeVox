@@ -182,6 +182,13 @@ async def websocket_voice_endpoint(websocket: WebSocket):
     vad = VADBuffer(silence_threshold_sec=VAD_SILENCE_THRESHOLD_SEC)
     agent = OllamaAgent(host=OLLAMA_HOST, model=OLLAMA_MODEL)
 
+    # Audio ingestion stats for periodic 1-second interval logging
+    last_stream_log = time.time()
+    chunk_bytes_received = 0
+    chunk_count = 0
+    sum_sq_energy = 0.0
+    sample_count = 0
+
     # Send initial clean diagram state to client
     await websocket.send_text(
         json.dumps({
@@ -262,6 +269,8 @@ async def websocket_voice_endpoint(websocket: WebSocket):
                         })
                     )
                     has_spoken_audio = True
+                else:
+                    logger.info("TTS returned empty audio bytes (synthesis skipped or unavailable).")
             except Exception as err:
                 logger.warning("TTS generation skipped: %s", err)
 
@@ -294,9 +303,36 @@ async def websocket_voice_endpoint(websocket: WebSocket):
             message = await websocket.receive()
             if "bytes" in message and message["bytes"]:
                 chunk = message["bytes"]
+                chunk_bytes_received += len(chunk)
+                chunk_count += 1
+
+                # Calculate RMS energy of incoming PCM16 chunk for logging
+                int16_chunk = np.frombuffer(chunk, dtype=np.int16)
+                if len(int16_chunk) > 0:
+                    float_samples = int16_chunk.astype(np.float32) / 32768.0
+                    sum_sq_energy += float(np.sum(float_samples ** 2))
+                    sample_count += len(float_samples)
+
+                now = time.time()
+                if now - last_stream_log >= 1.0:
+                    rms = float(np.sqrt(sum_sq_energy / max(1, sample_count)))
+                    logger.info(
+                        "Audio stream stats: %d bytes (%d chunks) in last %.1fs (RMS: %.4f)",
+                        chunk_bytes_received, chunk_count, now - last_stream_log, rms
+                    )
+                    last_stream_log = now
+                    chunk_bytes_received = 0
+                    chunk_count = 0
+                    sum_sq_energy = 0.0
+                    sample_count = 0
+
                 utterance_audio = vad.push_audio_chunk(chunk)
 
                 if utterance_audio is not None and len(utterance_audio) > 0:
+                    logger.info(
+                        "VAD detected utterance: %d samples (%.2fs)",
+                        len(utterance_audio), len(utterance_audio) / 16000
+                    )
                     # Notify frontend that speech ended and transcription started
                     await websocket.send_text(
                         json.dumps({"type": "status", "state": "thinking"})
@@ -310,6 +346,8 @@ async def websocket_voice_endpoint(websocket: WebSocket):
                     except Exception as err:
                         logger.error("STT transcription error: %s", err)
                         transcribed_text = ""
+
+                    logger.info("STT transcript: '%s'", transcribed_text)
 
                     if transcribed_text:
                         await websocket.send_text(
@@ -356,6 +394,38 @@ async def websocket_voice_endpoint(websocket: WebSocket):
                     )
                 elif msg_type == "get_diagram":
                     await broadcast_diagram()
+                elif msg_type in ("flush_audio", "end_of_speech"):
+                    logger.info("Received explicit audio flush request from client.")
+                    flushed_audio = vad.flush()
+                    if flushed_audio is not None and len(flushed_audio) > 0:
+                        logger.info(
+                            "Flushing %d buffered audio samples (%.2fs) for transcription.",
+                            len(flushed_audio), len(flushed_audio) / 16000
+                        )
+                        await websocket.send_text(json.dumps({"type": "status", "state": "thinking"}))
+                        try:
+                            transcribed_text = await asyncio.to_thread(
+                                shared_stt.transcribe, flushed_audio
+                            )
+                        except Exception as err:
+                            logger.error("STT transcription error during flush: %s", err)
+                            transcribed_text = ""
+
+                        logger.info("STT transcript from flush: '%s'", transcribed_text)
+                        if transcribed_text:
+                            await websocket.send_text(
+                                json.dumps({
+                                    "type": "transcript",
+                                    "text": transcribed_text,
+                                    "is_final": True,
+                                })
+                            )
+                            await process_utterance(transcribed_text)
+                        else:
+                            await websocket.send_text(json.dumps({"type": "status", "state": "idle"}))
+                    else:
+                        logger.debug("Flush called but buffer had no speech frames.")
+                        await websocket.send_text(json.dumps({"type": "status", "state": "idle"}))
                 elif msg_type in ("text", "text_query", "prompt"):
                     user_text = payload.get("text") or payload.get("prompt") or ""
                     user_text = str(user_text).strip()
