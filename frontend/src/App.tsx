@@ -143,6 +143,7 @@ function DiagramCanvas() {
   const [micError, setMicError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [transcript, setTranscript] = useState<string>('');
+  const [partialTranscript, setPartialTranscript] = useState<string>('');
   const [agentReply, setAgentReply] = useState<string>('Ready to diagram. Speak or type your architecture.');
   const [manualText, setManualText] = useState<string>('');
   const [copied, setCopied] = useState<boolean>(false);
@@ -177,8 +178,8 @@ function DiagramCanvas() {
       playbackContextRef.current = null;
     }
     isPlayingAudio.current = false;
-    setAgentState('idle');
-  }, []);
+    setAgentState(isMicActive ? 'listening' : 'idle');
+  }, [isMicActive]);
 
   const thinkingTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -189,68 +190,56 @@ function DiagramCanvas() {
     }
   }, []);
 
-  // Stop microphone streaming and flush buffered speech to backend
-  const stopMicrophone = useCallback(
-    (shouldFlush: boolean = true) => {
-      // 1. Send flush_audio BEFORE stopping tracks or resetting state
-      if (shouldFlush && wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-        try {
-          wsRef.current.send(JSON.stringify({ type: 'flush_audio' }));
-          // Transition UI status badge to Thinking... while waiting for backend response
-          setAgentState('thinking');
-          clearThinkingTimeout();
-          thinkingTimeoutRef.current = setTimeout(() => {
-            setAgentState((curr) => {
-              if (curr === 'thinking') {
-                setAgentReply('Speech processing timed out. Try speaking again.');
-                return 'idle';
-              }
-              return curr;
-            });
-          }, 15000);
-        } catch (err) {
-          console.warn('Failed to send flush_audio over WebSocket:', err);
-        }
+  // Stop microphone voice capture, notify backend, and return UI straight to Ready
+  const stopMicrophone = useCallback(() => {
+    // 1. Send stop_mic over WebSocket
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      try {
+        wsRef.current.send(JSON.stringify({ type: 'stop_mic' }));
+      } catch (err) {
+        console.warn('Failed to send stop_mic over WebSocket:', err);
       }
+    }
 
-      // 2. Cleanly stop audio nodes and media tracks
-      if (processorRef.current) {
-        try {
-          processorRef.current.disconnect();
-        } catch {}
-        processorRef.current = null;
-      }
-      if (audioInputRef.current) {
-        try {
-          audioInputRef.current.disconnect();
-        } catch {}
-        audioInputRef.current = null;
-      }
-      if (audioStreamRef.current) {
-        try {
-          audioStreamRef.current.getTracks().forEach((track) => track.stop());
-        } catch {}
-        audioStreamRef.current = null;
-      }
-      if (audioContextRef.current) {
-        try {
-          audioContextRef.current.close();
-        } catch {}
-        audioContextRef.current = null;
-      }
+    // 2. Cleanly stop audio processor, source, stream tracks, and close context immediately
+    if (processorRef.current) {
+      try {
+        processorRef.current.disconnect();
+      } catch {}
+      processorRef.current = null;
+    }
+    if (audioInputRef.current) {
+      try {
+        audioInputRef.current.disconnect();
+      } catch {}
+      audioInputRef.current = null;
+    }
+    if (audioStreamRef.current) {
+      try {
+        audioStreamRef.current.getTracks().forEach((track) => track.stop());
+      } catch {}
+      audioStreamRef.current = null;
+    }
+    if (audioContextRef.current) {
+      try {
+        audioContextRef.current.close();
+      } catch {}
+      audioContextRef.current = null;
+    }
 
-      // 3. Mark mic as inactive and reset RMS level
-      setIsMicActive(false);
-      setMicLevel(0);
-    },
-    [clearThinkingTimeout]
-  );
+    // 3. Clear partial text and reset state immediately to Ready
+    clearThinkingTimeout();
+    setPartialTranscript('');
+    setIsMicActive(false);
+    setMicLevel(0);
+    setAgentState('idle');
+  }, [clearThinkingTimeout]);
 
   // Process and play incoming audio buffers sequentially (AudioContext with HTMLAudioElement fallback)
   const playNextAudio = useCallback(async () => {
     if (audioPlayQueue.current.length === 0) {
       isPlayingAudio.current = false;
-      setAgentState('idle');
+      setAgentState(isMicActive ? 'listening' : 'idle');
       return;
     }
 
@@ -410,16 +399,24 @@ function DiagramCanvas() {
           if (data.type === 'diagram_update') {
             clearThinkingTimeout();
             updateDiagramFromData(data.diagram);
+          } else if (data.type === 'partial_transcript') {
+            if (data.text) {
+              setPartialTranscript(data.text);
+            }
           } else if (data.type === 'status') {
             const nextState = data.state || data.status;
             if (nextState === 'thinking' || nextState === 'speaking') {
               setAgentState(nextState);
+            } else if (nextState === 'listening') {
+              clearThinkingTimeout();
+              setAgentState('listening');
             } else {
               clearThinkingTimeout();
-              setAgentState('idle');
+              setAgentState(isMicActive ? 'listening' : 'idle');
             }
           } else if (data.type === 'transcript') {
             clearThinkingTimeout();
+            setPartialTranscript('');
             if (data.text) {
               setTranscript(data.text);
             }
@@ -436,7 +433,7 @@ function DiagramCanvas() {
             }
           } else if (data.type === 'error') {
             clearThinkingTimeout();
-            setAgentState('idle');
+            setAgentState(isMicActive ? 'listening' : 'idle');
             setIsSubmitting(false);
             if (data.message) {
               setAgentReply(`Notice: ${data.message}`);
@@ -454,7 +451,7 @@ function DiagramCanvas() {
         setAgentState('idle');
         setIsSubmitting(false);
         stopAudioPlayback();
-        stopMicrophone(false);
+        stopMicrophone();
         setWsNotice(`Backend unreachable at ${WS_BACKEND_URL}. Reconnecting in 3s (HTTP prompt fallback available).`);
         if (reconnectTimeout) {
           clearTimeout(reconnectTimeout);
@@ -591,7 +588,15 @@ function DiagramCanvas() {
       source.connect(processor);
       processor.connect(audioCtx.destination);
       setIsMicActive(true);
+      setAgentState('listening');
+      setPartialTranscript('');
       setMicError(null);
+
+      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+        try {
+          wsRef.current.send(JSON.stringify({ type: 'start_mic' }));
+        } catch {}
+      }
     } catch (err: unknown) {
       console.error('Microphone capture error:', err);
       setIsMicActive(false);
@@ -629,6 +634,7 @@ function DiagramCanvas() {
   const handleResetDiagram = async () => {
     stopAudioPlayback();
     setTranscript('');
+    setPartialTranscript('');
     setAgentReply('Diagram reset. Start describing a system.');
     setAgentState('idle');
     setNodes([]);
@@ -886,6 +892,23 @@ function DiagramCanvas() {
         {/* Bottom Voice & Transcript HUD */}
         <div className="voice-hud">
           <div className="hud-conversation">
+            {partialTranscript && (
+              <div
+                className="hud-bubble hud-user live-partial"
+                style={{
+                  borderLeftColor: '#38bdf8',
+                  background: 'rgba(56, 189, 248, 0.08)',
+                }}
+              >
+                <span className="hud-bubble-label" style={{ display: 'flex', alignItems: 'center', gap: 6, color: '#38bdf8' }}>
+                  <span className="pulsing-dot" style={{ width: 6, height: 6, background: '#38bdf8', display: 'inline-block' }} />
+                  Listening (Live Speech)
+                </span>
+                <span className="hud-text" style={{ fontStyle: 'italic', color: '#e2e8f0' }}>
+                  "{partialTranscript}..."
+                </span>
+              </div>
+            )}
             {transcript && (
               <div className="hud-bubble hud-user">
                 <span className="hud-bubble-label">You Said</span>
@@ -922,7 +945,13 @@ function DiagramCanvas() {
                   handleSendText();
                 }
               }}
-              placeholder="Or type system updates: 'Add a Redis cache between API and Database'..."
+              placeholder={
+                isMicActive && partialTranscript
+                  ? `🎙️ ${partialTranscript}...`
+                  : isMicActive
+                  ? "Listening live... Speak your architecture, or type updates here..."
+                  : "Or type system updates: 'Add a Redis cache between API and Database'..."
+              }
               className="hud-text-input"
               disabled={isSubmitting}
             />

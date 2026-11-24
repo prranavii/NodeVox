@@ -94,16 +94,20 @@ def test_vad_buffer():
     assert res_silence is not None
     assert len(res_silence) > 0
 
-    # Test explicit flush
+    # Test explicit flush and speech snapshot
     vad.reset()
     for i in range(0, len(voice_samples), 512):
         chunk = voice_samples[i:i + 512]
         if len(chunk) == 512:
             vad.push_audio_chunk(chunk.tobytes())
+    snapshot = vad.get_speech_snapshot()
+    assert snapshot is not None
+    assert len(snapshot) > 0
+
     flushed = vad.flush()
     assert flushed is not None
     assert len(flushed) > 0
-    print("[PASS] VADBuffer audio chunking, speech pause detection, and explicit flush verified.", flush=True)
+    print("[PASS] VADBuffer audio chunking, speech pause detection, snapshot, and explicit flush verified.", flush=True)
 
 
 def test_fastapi_and_websocket():
@@ -220,14 +224,15 @@ def test_fastapi_and_websocket():
                 raise WebSocketDisconnect(code=1000)
 
         mock_full_ws = MockFullWebSocket()
-        mock_full_ws.messages.append({"text": json.dumps({"type": "flush_audio"})})
+        mock_full_ws.messages.append({"text": json.dumps({"type": "start_mic"})})
+        mock_full_ws.messages.append({"text": json.dumps({"type": "stop_mic"})})
         try:
             run_coro(websocket_voice_endpoint(mock_full_ws))
         except WebSocketDisconnect:
             pass
         assert mock_full_ws.accepted is True
-        assert len(mock_full_ws.sent_messages) >= 3  # initial diagram_update, idle status, pong, thinking/agent_reply
-        print("[PASS] websocket_voice_endpoint connection, time/numpy stats, and message loop verified.", flush=True)
+        assert len(mock_full_ws.sent_messages) >= 4  # initial diagram_update, idle status, pong, listening status, idle status
+        print("[PASS] websocket_voice_endpoint connection, live STT handlers, stop_mic, and message loop verified.", flush=True)
     finally:
         OllamaAgent.check_health = orig_check_health
 

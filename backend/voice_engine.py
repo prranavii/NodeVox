@@ -33,7 +33,7 @@ WHISPER_MODEL = os.getenv("WHISPER_MODEL", "distil-small.en")
 WHISPER_COMPUTE_TYPE = os.getenv("WHISPER_COMPUTE_TYPE", "int8")
 OLLAMA_HOST = os.getenv("OLLAMA_HOST") or os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen2.5:1.5b")
-VAD_SILENCE_THRESHOLD_SEC = float(os.getenv("VAD_SILENCE_THRESHOLD_SEC", "1.2"))
+VAD_SILENCE_THRESHOLD_SEC = float(os.getenv("VAD_SILENCE_THRESHOLD_SEC", "0.9"))
 KOKORO_VOICE = os.getenv("KOKORO_VOICE", "af_heart")
 SAMPLE_RATE = 16000
 
@@ -231,6 +231,27 @@ class VADBuffer:
         self._pre_buffer.clear()
         self._silence_start_time = None
 
+    @property
+    def is_speaking(self) -> bool:
+        """Indicates whether voice activity is currently detected in ongoing audio stream."""
+        return self._is_speaking
+
+    def get_speech_snapshot(self) -> Optional[np.ndarray]:
+        """
+        Returns a snapshot copy of current ongoing speech for live partial transcription
+        without consuming or clearing the audio buffer.
+        """
+        min_samples = int(0.25 * self.sample_rate)  # at least ~250ms of audio
+        if self._speech_frames:
+            total_samples = sum(len(f) for f in self._speech_frames)
+            if total_samples >= min_samples:
+                return np.concatenate(self._speech_frames)
+        elif self._rolling_frames:
+            total_samples = sum(len(f) for f in self._rolling_frames)
+            if total_samples >= min_samples:
+                return np.concatenate(self._rolling_frames)
+        return None
+
 
 class FasterWhisperSTT:
     """Wrapper for fast, local CPU transcription using faster-whisper."""
@@ -252,14 +273,14 @@ class FasterWhisperSTT:
                 raise
         return self._model
 
-    def transcribe(self, audio: np.ndarray) -> str:
+    def transcribe(self, audio: np.ndarray, beam_size: int = 5) -> str:
         """Transcribes 16kHz float32 audio array into English text."""
         try:
             model = self._load_model()
             segments, _ = model.transcribe(
                 audio,
                 language="en",
-                beam_size=5,
+                beam_size=beam_size,
                 vad_filter=False,  # Audio has already been segmented and validated by VADBuffer
             )
             text = " ".join([seg.text.strip() for seg in segments]).strip()
