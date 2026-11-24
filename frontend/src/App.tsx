@@ -102,7 +102,8 @@ const getWsBackendUrl = (): string => {
     return meta.env.VITE_WS_URL;
   }
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const hostname = window.location.hostname && window.location.hostname !== '' ? window.location.hostname : '127.0.0.1';
+  const rawHost = window.location.hostname && window.location.hostname !== '' ? window.location.hostname : '127.0.0.1';
+  const hostname = rawHost === 'localhost' ? '127.0.0.1' : rawHost;
   return `${protocol}//${hostname}:8000/ws/voice`;
 };
 
@@ -121,7 +122,8 @@ const getHttpBackendUrl = (): string => {
     }
   }
   const protocol = window.location.protocol === 'https:' ? 'https:' : 'http:';
-  const hostname = window.location.hostname && window.location.hostname !== '' ? window.location.hostname : '127.0.0.1';
+  const rawHost = window.location.hostname && window.location.hostname !== '' ? window.location.hostname : '127.0.0.1';
+  const hostname = rawHost === 'localhost' ? '127.0.0.1' : rawHost;
   return `${protocol}//${hostname}:8000`;
 };
 
@@ -176,6 +178,44 @@ function DiagramCanvas() {
     }
     isPlayingAudio.current = false;
     setAgentState('idle');
+  }, []);
+
+  // Stop microphone streaming and flush buffered speech to backend
+  const stopMicrophone = useCallback(() => {
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      try {
+        wsRef.current.send(JSON.stringify({ type: 'flush_audio' }));
+      } catch (err) {
+        console.warn('Failed to send flush_audio over WebSocket:', err);
+      }
+    }
+
+    if (processorRef.current) {
+      try {
+        processorRef.current.disconnect();
+      } catch {}
+      processorRef.current = null;
+    }
+    if (audioInputRef.current) {
+      try {
+        audioInputRef.current.disconnect();
+      } catch {}
+      audioInputRef.current = null;
+    }
+    if (audioStreamRef.current) {
+      try {
+        audioStreamRef.current.getTracks().forEach((track) => track.stop());
+      } catch {}
+      audioStreamRef.current = null;
+    }
+    if (audioContextRef.current) {
+      try {
+        audioContextRef.current.close();
+      } catch {}
+      audioContextRef.current = null;
+    }
+    setIsMicActive(false);
+    setMicLevel(0);
   }, []);
 
   // Process and play incoming audio buffers sequentially (AudioContext with HTMLAudioElement fallback)
@@ -378,6 +418,7 @@ function DiagramCanvas() {
         setAgentState('idle');
         setIsSubmitting(false);
         stopAudioPlayback();
+        stopMicrophone();
         setWsNotice(`Backend unreachable at ${WS_BACKEND_URL}. Reconnecting in 3s (HTTP prompt fallback available).`);
         if (reconnectTimeout) {
           clearTimeout(reconnectTimeout);
@@ -401,12 +442,19 @@ function DiagramCanvas() {
         wsRef.current.close();
       }
     };
-  }, [queueAudioForPlayback, stopAudioPlayback, updateDiagramFromData]);
+  }, [queueAudioForPlayback, stopAudioPlayback, stopMicrophone, updateDiagramFromData]);
 
   // Start microphone streaming (16kHz mono 16-bit PCM with linear interpolation downsampling)
   const startMicrophone = async () => {
     stopAudioPlayback();
     setMicError(null);
+
+    if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
+      const msg = `Backend is disconnected (${WS_BACKEND_URL}). Please start uvicorn backend.main:app first.`;
+      setMicError(msg);
+      setAgentReply(msg);
+      return;
+    }
 
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       const msg = 'Microphone API (getUserMedia) not supported in this browser or context. Please use localhost or HTTPS.';
@@ -529,45 +577,6 @@ function DiagramCanvas() {
       setMicError(msg);
       setAgentReply(msg);
     }
-  };
-
-  // Stop microphone streaming and flush buffered speech to backend
-  const stopMicrophone = () => {
-    // Explicitly send flush_audio over WebSocket so backend immediately transcribes remaining audio
-    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-      try {
-        wsRef.current.send(JSON.stringify({ type: 'flush_audio' }));
-      } catch (err) {
-        console.warn('Failed to send flush_audio over WebSocket:', err);
-      }
-    }
-
-    if (processorRef.current) {
-      try {
-        processorRef.current.disconnect();
-      } catch {}
-      processorRef.current = null;
-    }
-    if (audioInputRef.current) {
-      try {
-        audioInputRef.current.disconnect();
-      } catch {}
-      audioInputRef.current = null;
-    }
-    if (audioStreamRef.current) {
-      try {
-        audioStreamRef.current.getTracks().forEach((track) => track.stop());
-      } catch {}
-      audioStreamRef.current = null;
-    }
-    if (audioContextRef.current) {
-      try {
-        audioContextRef.current.close();
-      } catch {}
-      audioContextRef.current = null;
-    }
-    setIsMicActive(false);
-    setMicLevel(0);
   };
 
   const toggleMic = () => {
