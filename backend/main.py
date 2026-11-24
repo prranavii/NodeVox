@@ -524,14 +524,12 @@ async def websocket_voice_endpoint(websocket: WebSocket):
                         )
                         await process_utterance(clean_transcribed)
                     else:
-                        logger.info("faster-whisper returned empty transcript.")
-                        target_state = "listening" if is_mic_active else "idle"
-                        await websocket.send_text(
-                            json.dumps({
-                                "type": "agent_reply",
-                                "text": "I detected sound but couldn't distinguish clear speech. Please try speaking closer to the microphone.",
-                            })
+                        logger.info(
+                            "faster-whisper returned empty transcript (duration: %.2fs).",
+                            len(utterance_audio) / 16000,
                         )
+                        target_state = "listening" if is_mic_active else "idle"
+                        # Do NOT inject persistent robot chat bubbles into the conversation for short noise/breaths
                         await websocket.send_text(
                             json.dumps({
                                 "type": "status",
@@ -659,6 +657,9 @@ async def websocket_voice_endpoint(websocket: WebSocket):
                             })
                         )
                 elif msg_type in ("text", "text_query", "prompt"):
+                    req_canvas_id = payload.get("canvas_id")
+                    if req_canvas_id:
+                        session_canvas_id = str(req_canvas_id).strip()
                     user_text = payload.get("text") or payload.get("prompt") or ""
                     user_text = str(user_text).strip()
                     if user_text:

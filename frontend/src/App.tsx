@@ -52,6 +52,7 @@ import {
 } from 'lucide-react';
 
 import { getLayoutedElements } from './layout';
+import { LandingPage } from './LandingPage';
 
 // Icon mapping per architecture category
 const getCategoryIcon = (category: string) => {
@@ -321,6 +322,35 @@ function DiagramCanvas() {
   const [agentReply, setAgentReply] = useState<string>('Ready to diagram. Speak or type your architecture.');
   const [manualText, setManualText] = useState<string>('');
   const [copied, setCopied] = useState<boolean>(false);
+
+  // View mode switcher: 'landing' (overview & local setup) or 'studio' (live canvas workspace)
+  const [viewMode, setViewMode] = useState<'landing' | 'studio'>(() => {
+    if (typeof window !== 'undefined') {
+      const urlParams = new URLSearchParams(window.location.search);
+      if (urlParams.get('studio') === 'true' || window.location.hash === '#studio') {
+        return 'studio';
+      }
+      return (localStorage.getItem('nodevox_view_mode') as 'landing' | 'studio') || 'landing';
+    }
+    return 'landing';
+  });
+
+  const handleLaunchStudio = (initialPrompt?: string) => {
+    setViewMode('studio');
+    try {
+      localStorage.setItem('nodevox_view_mode', 'studio');
+    } catch {
+      // ignore
+    }
+    if (initialPrompt) {
+      setManualText(initialPrompt);
+      setTimeout(() => {
+        if (textareaRef.current) {
+          textareaRef.current.focus();
+        }
+      }, 150);
+    }
+  };
 
   // Track typed prompts to prevent duplicate voice bubbles from backend echoes
   const recentTypedPromptRef = useRef<string>('');
@@ -1343,16 +1373,64 @@ function DiagramCanvas() {
     return { label: 'Ready', class: 'ready' };
   }, [agentState, isMicActive]);
 
+  if (viewMode === 'landing') {
+    return <LandingPage onLaunchStudio={handleLaunchStudio} canvasesCount={canvases.length} />;
+  }
+
   return (
     <div className="nodevox-app">
       {/* Header Bar */}
       <header className="nodevox-header">
         <div className="brand-section">
-          <div className="logo-badge">
+          <div
+            className="logo-badge"
+            onClick={() => {
+              setViewMode('landing');
+              try { localStorage.setItem('nodevox_view_mode', 'landing'); } catch {}
+            }}
+            style={{ cursor: 'pointer' }}
+            title="Return to Overview & Download"
+          >
             <Sparkles size={18} color="#ffffff" />
           </div>
-          <span className="brand-title">NodeVox</span>
+          <span
+            className="brand-title"
+            onClick={() => {
+              setViewMode('landing');
+              try { localStorage.setItem('nodevox_view_mode', 'landing'); } catch {}
+            }}
+            style={{ cursor: 'pointer' }}
+            title="Return to Overview & Download"
+          >
+            NodeVox
+          </span>
           <span className="brand-tag">100% Local</span>
+
+          {/* Mode Switcher Tabs */}
+          <div className="view-mode-tabs">
+            <button
+              type="button"
+              onClick={() => {
+                setViewMode('landing');
+                try { localStorage.setItem('nodevox_view_mode', 'landing'); } catch {}
+              }}
+              className="view-mode-tab"
+              title="Return to Overview & Local Download"
+            >
+              Overview
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setViewMode('studio');
+                try { localStorage.setItem('nodevox_view_mode', 'studio'); } catch {}
+              }}
+              className="view-mode-tab active"
+              title="Live Architecture Studio"
+            >
+              Studio
+            </button>
+          </div>
 
           {/* Active Canvas Badge */}
           <div className="active-canvas-badge" title={`Active Canvas: ${activeCanvas.title}`}>

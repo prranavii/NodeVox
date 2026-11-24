@@ -142,8 +142,8 @@ class VADBuffer:
                     if self._silence_start_time is None:
                         self._silence_start_time = now
                     if now - self._silence_start_time >= self.silence_threshold_sec:
-                        # Speech pause threshold met - extract complete segment (at least ~200ms of audio)
-                        min_frames = int(0.20 * self.sample_rate / self.chunk_size)
+                        # Speech pause threshold met - extract complete segment (at least ~400ms of audio)
+                        min_frames = int(0.40 * self.sample_rate / self.chunk_size)
                         if len(self._speech_frames) >= min_frames:
                             completed_utterance = np.concatenate(self._speech_frames)
                             logger.info(
@@ -303,11 +303,12 @@ class OllamaAgent:
         "Your role is to listen to the user describing software architectures, cloud services, and workflows, "
         "and proactively update the live diagram using your tools.\n\n"
         "Strict rules:\n"
-        "1. Whenever components, services, databases, queues, or connections are mentioned, call the provided tools "
-        "(add_or_update_node, connect_nodes, remove_node, reset_diagram) to mutate the graph.\n"
+        "1. CRITICAL: Whenever any components, services, databases, queues, or connections are mentioned, "
+        "you MUST call the provided tools (add_or_update_node, connect_nodes, remove_node, reset_diagram) IMMEDIATELY. "
+        "DO NOT just describe adding them in text or say 'we will connect them later'—always execute the tool calls now!\n"
         "2. Spoken responses must be CONCISE: strictly 1 to 2 short sentences.\n"
         "3. Speak in plain conversational English. NEVER use markdown symbols (no **, *, #, `), bullet lists, or URLs.\n"
-        "4. If a connection, protocol, or data flow is ambiguous, ask at most ONE brief clarifying question."
+        "4. If a connection is ambiguous, make a sensible default connection and state it briefly."
     )
 
     def __init__(self, host: str = OLLAMA_HOST, model: str = OLLAMA_MODEL) -> None:
@@ -407,6 +408,66 @@ class OllamaAgent:
             except Exception:
                 pass
         return found
+
+    def _fallback_extract_entities(self, user_text: str, model_reply: str, diagram: DiagramState) -> List[str]:
+        """
+        Fallback parser: When the local SLM generates conversational text acknowledging architecture
+        components without issuing formal tool_calls, extract and apply the components to diagram.
+        """
+        combined = f"{user_text} {model_reply}".lower()
+        actions: List[str] = []
+
+        # Check for reset
+        if any(w in user_text.lower() for w in ("reset diagram", "clear canvas", "start over", "clear diagram")):
+            diagram.reset_diagram()
+            return ["Reset diagram"]
+
+        # Known architectural entities map: (pattern, id, label, category, description)
+        known_components = [
+            (r"\bfrontend\b|\bclient\b|\bweb app\b|\breact\b", "frontend", "Frontend UI", "client", "Client Web Application"),
+            (r"\bapi gateway\b|\bgateway\b|\bapi\b", "api_gateway", "API Gateway", "gateway", "API Gateway & Router"),
+            (r"\bbackend\b|\bserver\b|\bmicroservice\b|\bbackend api\b", "backend", "Backend Service", "service", "Backend Application Service"),
+            (r"\bdatabase\b|\bpostgres\b|\bmysql\b|\bmongo\b|\bdb\b", "database", "Database", "database", "Primary Relational/NoSQL Database"),
+            (r"\bcache\b|\bredis\b|\bmemcached\b", "cache", "Redis Cache", "cache", "In-Memory Data Cache"),
+            (r"\bqueue\b|\bkafka\b|\brabbitmq\b|\bsqs\b", "queue", "Message Queue", "queue", "Asynchronous Event Queue"),
+            (r"\bauth\b|\bauthentication\b|\boauth\b", "auth", "Auth Service", "auth", "Identity & Auth Service"),
+            (r"\bstorage\b|\bs3\b|\bbucket\b", "storage", "Object Storage", "storage", "Cloud Object Storage"),
+        ]
+
+        added_nodes: List[str] = []
+        for pattern, node_id, label, cat, desc in known_components:
+            if re.search(pattern, combined):
+                diagram.add_or_update_node(node_id, label, cat, desc)
+                added_nodes.append(node_id)
+                actions.append(f"Added {label}")
+
+        # Derive logical connections if multiple components exist
+        if "frontend" in added_nodes and "api_gateway" in added_nodes:
+            diagram.connect_nodes("frontend", "api_gateway", "HTTP/REST")
+            actions.append("Connected Frontend to API Gateway")
+        if "api_gateway" in added_nodes and "backend" in added_nodes:
+            diagram.connect_nodes("api_gateway", "backend", "gRPC/Proxy")
+            actions.append("Connected API Gateway to Backend Service")
+        elif "frontend" in added_nodes and "backend" in added_nodes and "api_gateway" not in added_nodes:
+            diagram.connect_nodes("frontend", "backend", "HTTPS/REST")
+            actions.append("Connected Frontend to Backend Service")
+
+        if "backend" in added_nodes and "database" in added_nodes:
+            diagram.connect_nodes("backend", "database", "TCP/Pool")
+            actions.append("Connected Backend to Database")
+        elif "database" in added_nodes and "backend" in diagram.nodes:
+            diagram.connect_nodes("backend", "database", "TCP/Pool")
+            actions.append("Connected Backend to Database")
+
+        if "backend" in added_nodes and "cache" in added_nodes:
+            diagram.connect_nodes("backend", "cache", "TCP/Memory")
+            actions.append("Connected Backend to Cache")
+
+        if "backend" in added_nodes and "queue" in added_nodes:
+            diagram.connect_nodes("backend", "queue", "Pub/Sub")
+            actions.append("Connected Backend to Queue")
+
+        return actions
 
     def _synthesize_natural_reply(self, raw_reply: str, actions: List[str]) -> str:
         """
@@ -519,6 +580,13 @@ class OllamaAgent:
             result_text, action_summary = self._execute_tool(name, args, diagram)
             if action_summary:
                 executed_actions.append(action_summary)
+                diagram_changed = True
+
+        # 2b. Fallback: If SLM spoke about components without calling tools, extract entities deterministically
+        if not diagram_changed:
+            fallback_actions = self._fallback_extract_entities(user_text, content, diagram)
+            if fallback_actions:
+                executed_actions.extend(fallback_actions)
                 diagram_changed = True
 
         if diagram_changed and on_diagram_change:
