@@ -1,30 +1,31 @@
-import React, { useState } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import {
   Sparkles,
   ShieldCheck,
-  Zap,
+  Cpu,
   Mic,
   Volume2,
   Layers,
-  Cpu,
-  Database,
-  Terminal,
   Download,
   ExternalLink,
   Copy,
   Check,
-  Play,
   ArrowRight,
-  Monitor,
-  FolderGit2,
-  FileCode,
+  ChevronDown,
+  ChevronRight,
+  Terminal,
   Lock,
-  MessageSquare,
-  Server,
-  Cloud,
   Workflow,
   Radio,
-  ChevronRight,
+  FileCode,
+  Monitor,
+  Server,
+  Database,
+  Boxes,
+  KeyRound,
+  Activity,
+  HardDrive,
+  Cloud,
 } from 'lucide-react';
 
 interface LandingPageProps {
@@ -32,41 +33,108 @@ interface LandingPageProps {
   canvasesCount?: number;
 }
 
-export const LandingPage: React.FC<LandingPageProps> = ({
-  onLaunchStudio,
-  canvasesCount = 1,
-}) => {
-  const [copiedIndex, setCopiedIndex] = useState<number | null>(null);
+interface PreviewScenario {
+  id: string;
+  title: string;
+  prompt: string;
+  assistantReply: string;
+  nodes: { id: string; label: string; type: string; desc: string; icon: string }[];
+  connections: { from: string; to: string; label: string }[];
+  metrics: { apiCost: string; privacy: string; slmVram: string; latency: string };
+}
+
+const PREVIEW_SCENARIOS: PreviewScenario[] = [
+  {
+    id: 'api-db-cache',
+    title: 'API Gateway, Redis & Postgres',
+    prompt: 'Connect API Gateway to Backend Service with Redis cache and PostgreSQL',
+    assistantReply: 'Added API Gateway and Backend Service. Attached Redis Cache for fast lookups and PostgreSQL for persistent storage.',
+    nodes: [
+      { id: 'client', label: 'Web Client', type: 'client', desc: 'React Web SPA', icon: 'client' },
+      { id: 'gw', label: 'API Gateway', type: 'gateway', desc: 'Rate limiting & Routing', icon: 'gateway' },
+      { id: 'api', label: 'Backend API', type: 'service', desc: 'Business Logic Core', icon: 'service' },
+      { id: 'cache', label: 'Redis Cache', type: 'cache', desc: 'In-Memory Key/Value', icon: 'cache' },
+      { id: 'db', label: 'PostgreSQL', type: 'database', desc: 'Primary ACID Storage', icon: 'database' },
+    ],
+    connections: [
+      { from: 'Web Client', to: 'API Gateway', label: 'HTTPS' },
+      { from: 'API Gateway', to: 'Backend API', label: 'gRPC' },
+      { from: 'Backend API', to: 'Redis Cache', label: 'TCP/Cache' },
+      { from: 'Backend API', to: 'PostgreSQL', label: 'Connection Pool' },
+    ],
+    metrics: { apiCost: '$0', privacy: '100% Offline', slmVram: '1.4 GB', latency: '210 ms' },
+  },
+  {
+    id: 'kafka-queue',
+    title: 'Order Service & Kafka Queue',
+    prompt: 'Add Kafka message queue between Order Service and Notification Worker',
+    assistantReply: 'Configured Kafka event bus. Wired Order Service publisher to Notification Worker consumer with guaranteed delivery.',
+    nodes: [
+      { id: 'order', label: 'Order Service', type: 'service', desc: 'Checkout & Cart Engine', icon: 'service' },
+      { id: 'kafka', label: 'Kafka Queue', type: 'queue', desc: 'Distributed Event Log', icon: 'queue' },
+      { id: 'worker', label: 'Notification Worker', type: 'service', desc: 'Async Email/SMS Dispatch', icon: 'service' },
+      { id: 'analytics', label: 'Analytics DB', type: 'database', desc: 'Clickstream Storage', icon: 'database' },
+    ],
+    connections: [
+      { from: 'Order Service', to: 'Kafka Queue', label: 'Produce Event' },
+      { from: 'Kafka Queue', to: 'Notification Worker', label: 'Consume' },
+      { from: 'Kafka Queue', to: 'Analytics DB', label: 'CDC Stream' },
+    ],
+    metrics: { apiCost: '$0', privacy: '100% Offline', slmVram: '1.5 GB', latency: '190 ms' },
+  },
+  {
+    id: 'auth-storage',
+    title: 'Auth & S3 Object Storage',
+    prompt: 'Add Auth Service with JWT and Cloud Object Storage for user uploads',
+    assistantReply: 'Added Auth Service with JWT validation and connected Cloud Object Storage for secure media uploads.',
+    nodes: [
+      { id: 'client', label: 'Mobile App', type: 'client', desc: 'Native iOS/Android App', icon: 'client' },
+      { id: 'auth', label: 'Auth Service', type: 'auth', desc: 'OAuth2 / JWT Tokens', icon: 'auth' },
+      { id: 'backend', label: 'Media Backend', type: 'service', desc: 'Transcoding & Metadata', icon: 'service' },
+      { id: 's3', label: 'Object Storage', type: 'storage', desc: 'S3-Compatible Bucket', icon: 'storage' },
+    ],
+    connections: [
+      { from: 'Mobile App', to: 'Auth Service', label: 'Bearer Token' },
+      { from: 'Mobile App', to: 'Media Backend', label: 'Upload Stream' },
+      { from: 'Media Backend', to: 'Object Storage', label: 'Signed PUT' },
+    ],
+    metrics: { apiCost: '$0', privacy: '100% Offline', slmVram: '1.4 GB', latency: '180 ms' },
+  },
+];
+
+export const LandingPage: React.FC<LandingPageProps> = ({ onLaunchStudio }) => {
+  const [copiedCodeIdx, setCopiedCodeIdx] = useState<number | null>(null);
   const [activeOsTab, setActiveOsTab] = useState<'windows' | 'linux' | 'macos'>('windows');
+  const [activeScenarioId, setActiveScenarioId] = useState<string>('api-db-cache');
+  const [heroPrompt, setHeroPrompt] = useState<string>('');
+  const [isStackMenuOpen, setIsStackMenuOpen] = useState<boolean>(false);
+  const stackMenuRef = useRef<HTMLDivElement | null>(null);
 
-  const samplePrompts = [
-    {
-      title: 'Fullstack Microservices Flow',
-      query: 'Frontend UI and API Gateway connected to Backend Service and Database',
-      desc: 'Creates a 4-tier microservice architecture with auto-layout',
-      tags: ['Frontend', 'Gateway', 'Backend', 'Database'],
-    },
-    {
-      title: 'High-Throughput Caching & Queue',
-      query: 'Add Redis Cache and Kafka Message Queue after Backend Service',
-      desc: 'Connects in-memory caching and event pub/sub streams',
-      tags: ['Redis', 'Kafka', 'Streaming'],
-    },
-    {
-      title: 'Authentication & Cloud Storage',
-      query: 'Add Auth Service with OAuth and Cloud Object Storage for user uploads',
-      desc: 'Attaches security and S3-compatible storage tiers',
-      tags: ['Auth', 'OAuth', 'Storage'],
-    },
-  ];
+  const activeScenario = PREVIEW_SCENARIOS.find((s) => s.id === activeScenarioId) || PREVIEW_SCENARIOS[0];
 
-  const handleCopyCode = (code: string, idx: number) => {
-    navigator.clipboard.writeText(code);
-    setCopiedIndex(idx);
-    setTimeout(() => setCopiedIndex(null), 2000);
+  // Close popover when clicking outside
+  useEffect(() => {
+    const handleDocumentClick = (e: MouseEvent) => {
+      if (stackMenuRef.current && !stackMenuRef.current.contains(e.target as Node)) {
+        setIsStackMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleDocumentClick);
+    return () => document.removeEventListener('mousedown', handleDocumentClick);
+  }, []);
+
+  const handleCopy = (text: string, idx: number) => {
+    navigator.clipboard.writeText(text);
+    setCopiedCodeIdx(idx);
+    setTimeout(() => setCopiedCodeIdx(null), 2000);
   };
 
-  const handleDownloadLauncherScript = (type: 'ps1' | 'bat') => {
+  const handleHeroSubmit = (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    onLaunchStudio(heroPrompt.trim() || undefined);
+  };
+
+  const handleDownloadLauncherScript = (type: 'ps1' | 'bat' = 'ps1') => {
     let scriptContent = '';
     let filename = '';
 
@@ -89,13 +157,13 @@ if (-not $pyCmd) {
 }
 Write-Host "[+] Python detected: $(& python --version)" -ForegroundColor Green
 
-# 2. Check Ollama
+# 2. Check Ollama & Recommended SLM
 $ollamaCmd = Get-Command ollama -ErrorAction SilentlyContinue
 if (-not $ollamaCmd) {
     Write-Host "[!] Ollama is not installed or not in PATH." -ForegroundColor Yellow
     Write-Host "Please download Ollama from https://ollama.com/download" -ForegroundColor Yellow
 } else {
-    Write-Host "[+] Ollama detected. Ensuring qwen2.5:1.5b is ready..." -ForegroundColor Green
+    Write-Host "[+] Ollama detected. Ensuring qwen2.5:1.5b tool-calling SLM is ready..." -ForegroundColor Green
     & ollama pull qwen2.5:1.5b
 }
 
@@ -171,383 +239,595 @@ start http://127.0.0.1:5173
     URL.revokeObjectURL(url);
   };
 
+  const getNodeIcon = (icon: string) => {
+    switch (icon) {
+      case 'database':
+        return <Database size={15} />;
+      case 'cache':
+        return <HardDrive size={15} />;
+      case 'queue':
+        return <Boxes size={15} />;
+      case 'gateway':
+        return <Activity size={15} />;
+      case 'auth':
+        return <KeyRound size={15} />;
+      case 'storage':
+        return <Cloud size={15} />;
+      case 'client':
+        return <Monitor size={15} />;
+      default:
+        return <Server size={15} />;
+    }
+  };
+
   return (
-    <div className="landing-page-root">
+    <div className="landing-page">
       {/* Top Navbar */}
-      <nav className="landing-navbar">
-        <div className="landing-nav-container">
-          <div className="landing-brand" onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })}>
-            <div className="logo-badge">
-              <Sparkles size={20} color="#ffffff" />
+      <header className="site-nav">
+        <div className="nav-inner">
+          {/* Brand Left */}
+          <div className="nav-brand-group">
+            <div className="nav-logo" onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })}>
+              <div className="nav-logo-icon">
+                <Sparkles size={16} color="#ffffff" />
+              </div>
+              <span className="nav-logo-text">NodeVox</span>
             </div>
-            <span className="landing-brand-title">NodeVox</span>
-            <span className="brand-tag">100% Local SLM</span>
+            <span className="nav-slm-pill">100% Local SLM</span>
           </div>
 
-          <div className="landing-nav-links">
-            <a href="#why-slm">Why Local SLM</a>
-            <a href="#architecture">Architecture</a>
-            <a href="#quickstart">Quick Start</a>
-            <a href="#download">Download</a>
-          </div>
+          {/* Navigation Links with Popover */}
+          <nav className="nav-links">
+            {/* Popover Menu Trigger (image_da9306.jpg style) */}
+            <div className="nav-popover-trigger" ref={stackMenuRef}>
+              <button
+                type="button"
+                className={`nav-link-btn ${isStackMenuOpen ? 'open' : ''}`}
+                onClick={() => setIsStackMenuOpen(!isStackMenuOpen)}
+                aria-expanded={isStackMenuOpen}
+              >
+                <span>Local Stack</span>
+                <ChevronDown size={14} className="chevron-icon" />
+              </button>
 
-          <div className="landing-nav-actions">
+              {/* Popover Dropdown Card */}
+              {isStackMenuOpen && (
+                <div className="nav-popover-menu">
+                  <div className="popover-grid">
+                    {/* Left Feature Card (Golden / Amber Highlight) */}
+                    <div className="popover-feature-card">
+                      <div className="feature-card-glow" />
+                      <div className="feature-card-badge">
+                        <Lock size={12} color="#D97706" />
+                        <span>Air-Gapped Privacy</span>
+                      </div>
+                      <h4>Zero-Cloud Engineering</h4>
+                      <p>
+                        Your proprietary distributed architectures, microservices, and databases are processed 100% on your CPU and local GPU.
+                      </p>
+                      <div className="feature-card-quote">
+                        <span>"Zero external API keys. Zero cloud subscriptions. Complete sovereignty."</span>
+                      </div>
+                      <div className="feature-card-footer">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setIsStackMenuOpen(false);
+                            onLaunchStudio();
+                          }}
+                          className="popover-launch-link"
+                        >
+                          <span>Open Studio</span>
+                          <ArrowRight size={13} />
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Right Module Items */}
+                    <div className="popover-items-list">
+                      <div className="popover-module-item">
+                        <div className="module-icon-box" style={{ background: '#FFFBEB', color: '#D97706' }}>
+                          <Mic size={16} />
+                        </div>
+                        <div className="module-text">
+                          <span className="module-title">Whisper + Silero VAD</span>
+                          <span className="module-desc">Sub-second local voice capture with 8-bit quantization</span>
+                        </div>
+                      </div>
+
+                      <div className="popover-module-item">
+                        <div className="module-icon-box" style={{ background: '#EFF6FF', color: '#2563EB' }}>
+                          <Cpu size={16} />
+                        </div>
+                        <div className="module-text">
+                          <span className="module-title">Ollama SLM Tools</span>
+                          <span className="module-desc">Tool calling via Qwen 2.5 1.5B or Llama 3.2 3B (~1.5GB VRAM)</span>
+                        </div>
+                      </div>
+
+                      <div className="popover-module-item">
+                        <div className="module-icon-box" style={{ background: '#F5F3FF', color: '#7C3AED' }}>
+                          <Volume2 size={16} />
+                        </div>
+                        <div className="module-text">
+                          <span className="module-title">Kokoro 24kHz TTS</span>
+                          <span className="module-desc">Natural spoken feedback with instant barge-in interruption</span>
+                        </div>
+                      </div>
+
+                      <div className="popover-module-item">
+                        <div className="module-icon-box" style={{ background: '#ECFDF5', color: '#059669' }}>
+                          <Layers size={16} />
+                        </div>
+                        <div className="module-text">
+                          <span className="module-title">React Flow + Dagre</span>
+                          <span className="module-desc">Dynamic non-overlapping tiered system layouts</span>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Popover Bottom Footer Bar */}
+                  <div className="popover-bottom-bar">
+                    <span className="popover-bottom-label">Resources:</span>
+                    <a
+                      href="https://github.com/prranavii/NodeVox"
+                      target="_blank"
+                      rel="noreferrer"
+                      className="popover-bottom-link"
+                    >
+                      GitHub Repo
+                    </a>
+                    <a
+                      href="https://github.com/prranavii/NodeVox/blob/main/README.md"
+                      target="_blank"
+                      rel="noreferrer"
+                      className="popover-bottom-link"
+                    >
+                      Documentation
+                    </a>
+                    <a
+                      href="https://github.com/prranavii/NodeVox/releases"
+                      target="_blank"
+                      rel="noreferrer"
+                      className="popover-bottom-link"
+                    >
+                      Releases
+                    </a>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <a href="#why-local-slm" className="nav-link">
+              Why Local SLM
+            </a>
+            <a href="#pipeline" className="nav-link">
+              Pipeline
+            </a>
+            <a href="#quick-start" className="nav-link">
+              Quick Start
+            </a>
+            <a href="#download" className="nav-link">
+              Download
+            </a>
+          </nav>
+
+          {/* Action CTAs Right */}
+          <div className="nav-actions">
             <a
               href="https://github.com/prranavii/NodeVox"
               target="_blank"
               rel="noreferrer"
-              className="landing-nav-gh-btn"
+              className="nav-secondary-btn"
               title="View Source on GitHub"
             >
               <ExternalLink size={14} />
               <span>GitHub</span>
             </a>
             <button
+              type="button"
               onClick={() => onLaunchStudio()}
-              className="landing-nav-cta-btn"
-              title="Launch the live architecture studio"
+              className="nav-primary-pill"
+              title="Launch the live diagram studio"
             >
-              <Play size={14} fill="#ffffff" />
               <span>Launch Studio</span>
+              <ArrowRight size={14} />
             </button>
           </div>
         </div>
-      </nav>
+      </header>
 
       {/* Hero Section */}
-      <section className="landing-hero-section">
-        <div className="landing-hero-glow" />
-        <div className="landing-hero-container">
-          <div className="landing-hero-badge">
-            <ShieldCheck size={14} color="#38bdf8" />
-            <span>100% Local • Zero Cloud APIs • Total Architecture Privacy</span>
+      <section className="hero-section">
+        {/* Subtle Architectural Drafting Grid Background */}
+        <div className="drafting-grid" />
+        <div className="hero-warm-glow" />
+
+        <div className="hero-container">
+          {/* Trust / Local Stack Strip Above Headline */}
+          <div className="stack-strip-pill">
+            <span className="strip-label">Powered 100% locally by</span>
+            <div className="strip-items">
+              <span className="strip-badge">Ollama SLM</span>
+              <span className="strip-dot">•</span>
+              <span className="strip-badge">faster-whisper</span>
+              <span className="strip-dot">•</span>
+              <span className="strip-badge">Silero VAD</span>
+              <span className="strip-dot">•</span>
+              <span className="strip-badge">Kokoro TTS</span>
+              <span className="strip-dot">•</span>
+              <span className="strip-badge">React Flow</span>
+            </div>
           </div>
 
-          <h1 className="landing-hero-headline">
-            Voice-Driven System Architecture <br />
-            <span className="landing-gradient-text">Powered by Local SLMs</span>
+          {/* Main Headline */}
+          <h1 className="hero-headline">
+            Design system architectures by voice, <br />
+            <span className="editorial-emphasis">powered by local SLMs</span>
           </h1>
 
-          <p className="landing-hero-subtext">
-            Speak aloud or type your distributed systems, microservices, databases, and queues.
-            NodeVox transcribes offline with <strong>faster-whisper</strong>, executes native diagram tools via
-            local <strong>Ollama SLMs</strong> (<code className="landing-inline-code">qwen2.5:1.5b</code> / <code className="landing-inline-code">llama3.2:3b</code>),
-            and mutates live <strong>React Flow + Dagre</strong> graphs in real time.
+          {/* Subtitle */}
+          <p className="hero-subtext">
+            Speak into your microphone or type architectural updates. NodeVox transcribes offline with{' '}
+            <strong>faster-whisper</strong>, plans graph mutations using local <strong>Ollama tool calling</strong> (
+            <code className="code-pill">qwen2.5:1.5b</code> / <code className="code-pill">llama3.2:3b</code>), renders
+            self-organizing <strong>React Flow + Dagre</strong> diagrams, and speaks confirmations via <strong>Kokoro TTS</strong>.
           </p>
 
-          <div className="landing-hero-ctas">
-            <button
-              onClick={() => onLaunchStudio()}
-              className="landing-primary-btn"
-              title="Open the live diagramming workspace"
-            >
-              <Play size={16} fill="#ffffff" />
-              <span>Open Canvas Studio</span>
-              <ArrowRight size={16} />
+          {/* Hero Interactive Input / CTA Bar (image_da92e6.jpg inspiration) */}
+          <form className="hero-input-bar" onSubmit={handleHeroSubmit}>
+            <div className="hero-input-icon">
+              <Mic size={18} color="#D97706" />
+            </div>
+            <input
+              type="text"
+              value={heroPrompt}
+              onChange={(e) => setHeroPrompt(e.target.value)}
+              placeholder="Describe a system (e.g., 'Connect API Gateway to Backend with Redis & Postgres')..."
+              className="hero-text-input"
+            />
+            <button type="submit" className="hero-submit-pill">
+              <span>Launch Studio</span>
+              <ArrowRight size={15} />
             </button>
+          </form>
 
-            <a href="#download" className="landing-secondary-btn" title="Jump to Download & Local Setup">
-              <Download size={16} />
-              <span>Download Local Bundle</span>
+          {/* Secondary Action Link */}
+          <div className="hero-secondary-links">
+            <a href="#download" className="hero-quick-link">
+              <Download size={14} />
+              <span>Download Local Windows Launcher (.ps1)</span>
+            </a>
+            <span className="hero-link-sep">•</span>
+            <a href="#quick-start" className="hero-quick-link">
+              <Terminal size={14} />
+              <span>View CLI Setup Commands</span>
             </a>
           </div>
-
-          {/* Quick Metrics Bar */}
-          <div className="landing-metrics-bar">
-            <div className="landing-metric-item">
-              <div className="metric-val">$0</div>
-              <div className="metric-lbl">Cloud API Keys</div>
-            </div>
-            <div className="metric-divider" />
-            <div className="landing-metric-item">
-              <div className="metric-val">~1.5 GB</div>
-              <div className="metric-lbl">SLM VRAM Footprint</div>
-            </div>
-            <div className="metric-divider" />
-            <div className="landing-metric-item">
-              <div className="metric-val">24 kHz</div>
-              <div className="metric-lbl">Kokoro TTS Output</div>
-            </div>
-            <div className="metric-divider" />
-            <div className="landing-metric-item">
-              <div className="metric-val">&lt; 300 ms</div>
-              <div className="metric-lbl">Silero VAD Turn Latency</div>
-            </div>
-          </div>
         </div>
       </section>
 
-      {/* Interactive Try-it Demo Section */}
-      <section className="landing-demo-section">
-        <div className="landing-section-container">
-          <div className="landing-section-header">
-            <div className="section-badge">
-              <Sparkles size={13} color="#a855f7" />
-              <span>Interactive Workflow</span>
-            </div>
-            <h2>See How Speech Mutates Architecture</h2>
-            <p>
-              Click any architecture prompt below to jump straight into the studio with that system design rendered on your live canvas:
-            </p>
-          </div>
-
-          <div className="landing-prompt-cards">
-            {samplePrompts.map((p, idx) => (
-              <div
-                key={idx}
-                className="landing-prompt-card"
-                onClick={() => onLaunchStudio(p.query)}
-                title={`Launch Studio with: "${p.query}"`}
-              >
-                <div className="prompt-card-top">
-                  <div className="prompt-card-icon">
-                    <Workflow size={18} color="#38bdf8" />
-                  </div>
-                  <span className="prompt-card-title">{p.title}</span>
+      {/* Interactive Architecture Showcase Card (image_da92e6.jpg Layout Reference) */}
+      <section className="showcase-section">
+        <div className="section-container">
+          <div className="showcase-card">
+            {/* Top Metric Bar with Light Gold Accents */}
+            <div className="showcase-metrics-bar">
+              <div className="metric-box">
+                <div className="metric-num-row">
+                  <span className="metric-number">{activeScenario.metrics.apiCost}</span>
+                  <span className="metric-badge green">100% Free</span>
                 </div>
-                <p className="prompt-card-query">"{p.query}"</p>
-                <p className="prompt-card-desc">{p.desc}</p>
-                <div className="prompt-card-footer">
-                  <div className="prompt-tags">
-                    {p.tags.map((t, i) => (
-                      <span key={i} className="prompt-tag">
-                        {t}
-                      </span>
-                    ))}
-                  </div>
-                  <div className="prompt-try-link">
-                    <span>Try in Studio</span>
-                    <ChevronRight size={14} />
-                  </div>
+                <span className="metric-label">Cloud API Cost</span>
+              </div>
+
+              <div className="metric-divider" />
+
+              <div className="metric-box">
+                <div className="metric-num-row">
+                  <span className="metric-number">{activeScenario.metrics.privacy}</span>
+                  <span className="metric-badge amber">Zero Leak</span>
+                </div>
+                <span className="metric-label">Architecture Privacy</span>
+              </div>
+
+              <div className="metric-divider" />
+
+              <div className="metric-box">
+                <div className="metric-num-row">
+                  <span className="metric-number">{activeScenario.metrics.slmVram}</span>
+                  <span className="metric-badge blue">qwen2.5:1.5b</span>
+                </div>
+                <span className="metric-label">SLM VRAM Footprint</span>
+              </div>
+
+              <div className="metric-divider" />
+
+              <div className="metric-box">
+                <div className="metric-num-row">
+                  <span className="metric-number">{activeScenario.metrics.latency}</span>
+                  <span className="metric-badge purple">Full-Duplex</span>
+                </div>
+                <span className="metric-label">VAD Turn Latency</span>
+              </div>
+            </div>
+
+            {/* Showcase Scenario Selector Tabs */}
+            <div className="showcase-tabs-row">
+              <span className="tabs-intro-label">Interactive Prompt Showcase:</span>
+              <div className="scenario-pills">
+                {PREVIEW_SCENARIOS.map((scenario) => (
+                  <button
+                    key={scenario.id}
+                    type="button"
+                    onClick={() => setActiveScenarioId(scenario.id)}
+                    className={`scenario-pill ${activeScenarioId === scenario.id ? 'active' : ''}`}
+                  >
+                    <span>{scenario.title}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Live Interactive Preview Canvas Box */}
+            <div className="preview-canvas-box">
+              {/* Header inside canvas box */}
+              <div className="canvas-preview-header">
+                <div className="preview-user-turn">
+                  <span className="preview-tag">Spoken Prompt:</span>
+                  <span className="preview-quote">"{activeScenario.prompt}"</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onLaunchStudio(activeScenario.prompt)}
+                  className="canvas-try-btn"
+                  title="Open this diagram in Live Canvas Studio"
+                >
+                  <span>Open in Live Studio</span>
+                  <ArrowRight size={13} />
+                </button>
+              </div>
+
+              {/* Node & Edge Mock Diagram */}
+              <div className="preview-diagram-stage">
+                <div className="diagram-nodes-row">
+                  {activeScenario.nodes.map((node, i) => (
+                    <React.Fragment key={node.id}>
+                      <div className={`stage-node-card ${node.type}`}>
+                        <div className="node-icon-bubble">{getNodeIcon(node.icon)}</div>
+                        <div className="node-info">
+                          <span className="node-label">{node.label}</span>
+                          <span className="node-desc">{node.desc}</span>
+                        </div>
+                      </div>
+                      {i < activeScenario.nodes.length - 1 && (
+                        <div className="stage-connector">
+                          <div className="connector-line" />
+                          <span className="connector-badge">
+                            {activeScenario.connections[i]?.label || 'connect'}
+                          </span>
+                        </div>
+                      )}
+                    </React.Fragment>
+                  ))}
                 </div>
               </div>
-            ))}
+
+              {/* Spoken Reply Bubble */}
+              <div className="preview-assistant-reply">
+                <div className="reply-avatar">
+                  <Sparkles size={14} color="#ffffff" />
+                </div>
+                <div className="reply-body">
+                  <div className="reply-header">
+                    <span className="reply-author">NodeVox Spoken Confirmation</span>
+                    <span className="reply-badge">Kokoro 24kHz</span>
+                  </div>
+                  <p className="reply-text">"{activeScenario.assistantReply}"</p>
+                </div>
+              </div>
+            </div>
           </div>
         </div>
       </section>
 
-      {/* Why Local SLM Feature Grid */}
-      <section id="why-slm" className="landing-features-section">
-        <div className="landing-section-container">
-          <div className="landing-section-header">
-            <div className="section-badge">
-              <ShieldCheck size={13} color="#34d399" />
-              <span>Privacy & Performance</span>
-            </div>
+      {/* Why Local SLM Section */}
+      <section id="why-local-slm" className="features-section">
+        <div className="section-container">
+          <div className="section-header">
+            <span className="section-badge">Privacy & Sovereignty</span>
             <h2>Why Build with Local Small Language Models?</h2>
             <p>
-              Cloud LLMs leak internal network topologies and require ongoing token billing. NodeVox is architected from the ground up for sovereign, offline engineering.
+              Sending internal cloud blueprints or distributed microservice architectures to public LLM APIs risks proprietary data exposure.
+              NodeVox runs sovereign SLMs locally on your own machine.
             </p>
           </div>
 
-          <div className="landing-feature-grid">
-            <div className="landing-feature-card">
-              <div className="feature-icon-wrapper" style={{ background: 'rgba(56, 189, 248, 0.15)', color: '#38bdf8' }}>
-                <Lock size={20} />
+          <div className="features-grid">
+            <div className="feature-card">
+              <div className="feature-icon" style={{ background: '#FEF3C7', color: '#D97706' }}>
+                <ShieldCheck size={20} />
               </div>
               <h3>100% Air-Gapped Privacy</h3>
               <p>
-                Your software architectures, security boundaries, and database topologies never leave your localhost. Zero telemetry, zero external model training, zero data leaks.
+                Zero external telemetry, zero model training on your prompts, and zero cloud API keys. Your architecture state stays strictly on localhost.
               </p>
             </div>
 
-            <div className="landing-feature-card">
-              <div className="feature-icon-wrapper" style={{ background: 'rgba(168, 85, 247, 0.15)', color: '#a855f7' }}>
+            <div className="feature-card">
+              <div className="feature-icon" style={{ background: '#EFF6FF', color: '#2563EB' }}>
                 <Cpu size={20} />
               </div>
               <h3>Low-VRAM Tool Calling</h3>
               <p>
-                Engineered for compact SLMs like <strong>Qwen 2.5 1.5B</strong> (~1GB VRAM) and <strong>Llama 3.2 3B</strong>. Fast deterministic tool execution without needing enterprise GPUs.
+                Engineered for small parameter models like <strong>Qwen 2.5 1.5B</strong> (~1GB VRAM) and <strong>Llama 3.2 3B</strong>, delivering crisp diagram updates on consumer laptops.
               </p>
             </div>
 
-            <div className="landing-feature-card">
-              <div className="feature-icon-wrapper" style={{ background: 'rgba(52, 211, 153, 0.15)', color: '#34d399' }}>
+            <div className="feature-card">
+              <div className="feature-icon" style={{ background: '#ECFDF5', color: '#059669' }}>
                 <Mic size={20} />
               </div>
-              <h3>Sub-Second Faster-Whisper STT</h3>
+              <h3>Offline Faster-Whisper STT</h3>
               <p>
-                Local 8-bit quantized <strong>faster-whisper</strong> paired with <strong>Silero VAD</strong> provides fast, offline streaming transcription that pauses and flushes naturally.
+                Combines 8-bit quantized <strong>faster-whisper</strong> with <strong>Silero VAD</strong> to capture continuous speech with natural pause detection and zero lag.
               </p>
             </div>
 
-            <div className="landing-feature-card">
-              <div className="feature-icon-wrapper" style={{ background: 'rgba(251, 191, 36, 0.15)', color: '#fbbf24' }}>
+            <div className="feature-card">
+              <div className="feature-icon" style={{ background: '#F5F3FF', color: '#7C3AED' }}>
                 <Volume2 size={20} />
               </div>
-              <h3>High-Fidelity Kokoro Voice</h3>
+              <h3>Spoken Confirmations via Kokoro</h3>
               <p>
-                Offline 24kHz text-to-speech engine speaks concise 1–2 sentence architecture confirmations with natural inflection, full barge-in interruption, and replay buttons.
+                Offline 24kHz text-to-speech provides concise verbal confirmations with instant barge-in support when you speak or click.
               </p>
             </div>
 
-            <div className="landing-feature-card">
-              <div className="feature-icon-wrapper" style={{ background: 'rgba(244, 63, 94, 0.15)', color: '#f43f5e' }}>
+            <div className="feature-card">
+              <div className="feature-icon" style={{ background: '#FFF1F2', color: '#E11D48' }}>
                 <Layers size={20} />
               </div>
-              <h3>Self-Organizing Dagre Layouts</h3>
+              <h3>Dynamic Dagre Graph Layouts</h3>
               <p>
-                Directed graph algorithm automatically aligns multi-tier architectures (Client ➔ Gateway ➔ Services ➔ Databases) with zero wire crossing or node overlap.
+                Directed graph auto-layout arranges services, caches, queues, and databases into clean tiered hierarchies without wire crossing.
               </p>
             </div>
 
-            <div className="landing-feature-card">
-              <div className="feature-icon-wrapper" style={{ background: 'rgba(129, 140, 248, 0.15)', color: '#818cf8' }}>
-                <FolderGit2 size={20} />
+            <div className="feature-card">
+              <div className="feature-icon" style={{ background: '#F0FDF4', color: '#16A34A' }}>
+                <Workflow size={20} />
               </div>
-              <h3>Multi-Canvas Files Workspace</h3>
+              <h3>Multi-Canvas Workspace</h3>
               <p>
-                Manage multiple architecture files simultaneously with a left-docked files manager, inline renaming, persistent browser storage, and instant JSON exports.
+                Create, switch, rename, and export multiple system diagrams with persistent local storage and full-duplex WebSocket sync.
               </p>
             </div>
           </div>
         </div>
       </section>
 
-      {/* Architecture & Data Flow */}
-      <section id="architecture" className="landing-arch-section">
-        <div className="landing-section-container">
-          <div className="landing-section-header">
-            <div className="section-badge">
-              <Workflow size={13} color="#38bdf8" />
-              <span>Full-Duplex Pipeline</span>
-            </div>
-            <h2>End-to-End Local Architecture</h2>
+      {/* End-to-End Pipeline Section */}
+      <section id="pipeline" className="pipeline-section">
+        <div className="section-container">
+          <div className="section-header">
+            <span className="section-badge">Architecture Flow</span>
+            <h2>End-to-End Local Pipeline</h2>
             <p>
-              How audio bytes and JSON controls flow through our high-performance Python FastAPI and Web Audio stack:
+              How 16kHz audio frames and JSON controls traverse our local FastAPI backend and Web Audio stack:
             </p>
           </div>
 
-          <div className="landing-arch-diagram">
-            <div className="arch-flow-box">
-              <div className="arch-step">
-                <div className="arch-step-badge">1. Capture</div>
-                <div className="arch-step-icon">
-                  <Mic size={22} color="#38bdf8" />
-                </div>
-                <h4>Browser Web Audio</h4>
-                <p>Streams 16kHz mono PCM16 audio chunks over WebSocket <code className="landing-inline-code">/ws/voice</code></p>
-              </div>
+          <div className="pipeline-flow-card">
+            <div className="pipeline-step">
+              <div className="step-num">01</div>
+              <h4>Web Audio Capture</h4>
+              <p>Browser streams 16kHz mono PCM16 audio chunks over WebSocket <code className="code-pill">/ws/voice</code></p>
+            </div>
 
-              <div className="arch-arrow">➔</div>
+            <div className="step-arrow">➔</div>
 
-              <div className="arch-step">
-                <div className="arch-step-badge">2. STT & VAD</div>
-                <div className="arch-step-icon">
-                  <Radio size={22} color="#34d399" />
-                </div>
-                <h4>Silero VAD + Whisper</h4>
-                <p>Detects natural speech pauses and transcribes offline with <code className="landing-inline-code">faster-whisper</code></p>
-              </div>
+            <div className="pipeline-step">
+              <div className="step-num">02</div>
+              <h4>Silero VAD & Whisper</h4>
+              <p>Detects speech pauses and transcribes offline with int8 <code className="code-pill">faster-whisper</code></p>
+            </div>
 
-              <div className="arch-arrow">➔</div>
+            <div className="step-arrow">➔</div>
 
-              <div className="arch-step">
-                <div className="arch-step-badge">3. SLM Agent</div>
-                <div className="arch-step-icon">
-                  <Cpu size={22} color="#a855f7" />
-                </div>
-                <h4>Ollama Tool Calling</h4>
-                <p>Executes diagram mutations (<code className="landing-inline-code">add_node</code>, <code className="landing-inline-code">connect</code>)</p>
-              </div>
+            <div className="pipeline-step">
+              <div className="step-num">03</div>
+              <h4>Ollama SLM Tools</h4>
+              <p>Executes diagram tools (<code className="code-pill">add_or_update_node</code>, <code className="code-pill">connect_nodes</code>)</p>
+            </div>
 
-              <div className="arch-arrow">➔</div>
+            <div className="step-arrow">➔</div>
 
-              <div className="arch-step">
-                <div className="arch-step-badge">4. Canvas & TTS</div>
-                <div className="arch-step-icon">
-                  <Layers size={22} color="#fbbf24" />
-                </div>
-                <h4>React Flow + Kokoro</h4>
-                <p>Broadcasts live Dagre layout graph updates and streams 24kHz speech audio</p>
-              </div>
+            <div className="pipeline-step">
+              <div className="step-num">04</div>
+              <h4>Canvas & Voice</h4>
+              <p>Renders Dagre layout on React Flow and streams 24kHz Kokoro speech audio</p>
             </div>
           </div>
         </div>
       </section>
 
       {/* Download & Local Setup Section */}
-      <section id="download" className="landing-download-section">
-        <div className="landing-section-container">
-          <div className="landing-section-header">
-            <div className="section-badge">
-              <Download size={13} color="#38bdf8" />
-              <span>Local Deployment</span>
-            </div>
-            <h2>Download & Local Setup</h2>
+      <section id="download" className="download-section">
+        <div className="section-container">
+          <div className="section-header">
+            <span className="section-badge">Local Installation</span>
+            <h2>Download for Windows (Local SLM Bundle)</h2>
             <p>
-              Run NodeVox 100% locally on Windows x64, Linux, or macOS with no external dependencies or cloud tokens.
+              Run NodeVox 100% locally with zero external dependencies, no cloud subscriptions, and full data privacy.
             </p>
           </div>
 
-          {/* Quick-Start Launchers (Windows) */}
-          <div className="download-bundle-card">
-            <div className="bundle-header">
-              <div className="bundle-title-group">
-                <div className="bundle-icon">
-                  <Monitor size={24} color="#38bdf8" />
-                </div>
-                <div>
-                  <h3>Windows Quick-Start Launcher (1-Click Script)</h3>
-                  <p>Automatically checks Python, pulls <code className="landing-inline-code">qwen2.5:1.5b</code> in Ollama, and starts both servers.</p>
-                </div>
+          {/* Download Launcher Card */}
+          <div className="launcher-download-card">
+            <div className="launcher-left">
+              <div className="launcher-icon-box">
+                <Monitor size={28} color="#D97706" />
               </div>
-              <div className="bundle-buttons">
-                <button
-                  onClick={() => handleDownloadLauncherScript('ps1')}
-                  className="download-script-btn"
-                  title="Download PowerShell launcher script"
-                >
-                  <Download size={15} />
-                  <span>Download start-nodevox.ps1</span>
-                </button>
-                <button
-                  onClick={() => handleDownloadLauncherScript('bat')}
-                  className="download-script-btn secondary"
-                  title="Download Windows Command Batch script"
-                >
-                  <Download size={15} />
-                  <span>Download start-nodevox.bat</span>
-                </button>
+              <div className="launcher-text">
+                <h3>Windows Quick-Start Launcher (One-Click PowerShell)</h3>
+                <p>
+                  Downloads <code className="code-pill">start-nodevox.ps1</code> to automatically verify Python, pull{' '}
+                  <code className="code-pill">qwen2.5:1.5b</code> in Ollama, install dependencies, and launch NodeVox.
+                </p>
+                <div className="launcher-specs">
+                  <span>Windows 10 / 11 (64-bit)</span>
+                  <span>•</span>
+                  <span>Python 3.11 or 3.12</span>
+                  <span>•</span>
+                  <span>Ollama with qwen2.5:1.5b</span>
+                  <span>•</span>
+                  <span>&gt;= 4GB RAM</span>
+                </div>
               </div>
             </div>
 
-            <div className="bundle-specs-grid">
-              <div className="spec-item">
-                <span className="spec-label">Operating System:</span>
-                <span className="spec-val">Windows 10 / 11 (64-bit), Linux x64, macOS</span>
-              </div>
-              <div className="spec-item">
-                <span className="spec-label">Recommended SLM:</span>
-                <span className="spec-val">qwen2.5:1.5b (or llama3.2:3b / qwen2.5:7b)</span>
-              </div>
-              <div className="spec-item">
-                <span className="spec-label">Local Speech Engine:</span>
-                <span className="spec-val">faster-whisper (int8) + Kokoro TTS (24kHz)</span>
-              </div>
-              <div className="spec-item">
-                <span className="spec-label">Hardware Footprint:</span>
-                <span className="spec-val">CPU or GPU with &gt;= 4GB RAM</span>
-              </div>
+            <div className="launcher-right">
+              <button
+                type="button"
+                onClick={() => handleDownloadLauncherScript('ps1')}
+                className="launcher-download-btn"
+                title="Download start-nodevox.ps1 script"
+              >
+                <Download size={16} />
+                <span>Download start-nodevox.ps1</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => handleDownloadLauncherScript('bat')}
+                className="launcher-download-btn-subtle"
+                title="Download Windows Command Batch script"
+              >
+                <Download size={15} />
+                <span>Download start-nodevox.bat</span>
+              </button>
             </div>
           </div>
 
-          {/* Manual Step-by-Step CLI Setup */}
-          <div id="quickstart" className="landing-cli-setup-card">
-            <div className="cli-tabs-header">
-              <div className="cli-title">
-                <Terminal size={18} color="#94a3b8" />
-                <span>Manual Command-Line Installation</span>
+          {/* Manual CLI Commands */}
+          <div id="quick-start" className="cli-commands-card">
+            <div className="cli-card-top">
+              <div className="cli-card-title">
+                <Terminal size={17} color="#525866" />
+                <span>Manual Command-Line Setup</span>
               </div>
-              <div className="cli-os-tabs">
+              <div className="cli-os-switch">
                 <button
-                  className={`os-tab-btn ${activeOsTab === 'windows' ? 'active' : ''}`}
+                  type="button"
+                  className={`os-btn ${activeOsTab === 'windows' ? 'active' : ''}`}
                   onClick={() => setActiveOsTab('windows')}
                 >
                   Windows (PowerShell)
                 </button>
                 <button
-                  className={`os-tab-btn ${activeOsTab === 'linux' ? 'active' : ''}`}
+                  type="button"
+                  className={`os-btn ${activeOsTab === 'linux' ? 'active' : ''}`}
                   onClick={() => setActiveOsTab('linux')}
                 >
                   Linux / macOS (Bash)
@@ -555,22 +835,23 @@ start http://127.0.0.1:5173
               </div>
             </div>
 
-            <div className="cli-content-body">
+            <div className="cli-terminal-body">
               {activeOsTab === 'windows' ? (
-                <div className="cli-code-block">
-                  <div className="cli-code-top">
-                    <span className="cli-lang">PowerShell</span>
+                <div className="terminal-code-block">
+                  <div className="terminal-actions">
+                    <span className="terminal-shell-label">PowerShell</span>
                     <button
-                      className="cli-copy-btn"
+                      type="button"
+                      className="terminal-copy-btn"
                       onClick={() =>
-                        handleCopyCode(
-                          `# 1. Clone repository\ngit clone https://github.com/prranavii/NodeVox.git\ncd NodeVox\n\n# 2. Pull local SLM with Ollama\nollama pull qwen2.5:1.5b\n\n# 3. Install backend dependencies\npip install -r backend/requirements.txt\n\n# 4. Start backend server\npython -m uvicorn backend.main:app --reload --port 8000\n\n# 5. In another terminal, start frontend canvas\ncd frontend\nnpm install\nnpm run dev`,
+                        handleCopy(
+                          `# 1. Clone repository\ngit clone https://github.com/prranavii/NodeVox.git\ncd NodeVox\n\n# 2. Pull local SLM in Ollama\nollama pull qwen2.5:1.5b\n\n# 3. Install backend dependencies\npip install -r backend/requirements.txt\n\n# 4. Start FastAPI backend (port 8000)\npython -m uvicorn backend.main:app --reload --port 8000\n\n# 5. In a second terminal, start frontend canvas\ncd frontend\nnpm install\nnpm run dev`,
                           1
                         )
                       }
                     >
-                      {copiedIndex === 1 ? <Check size={14} color="#34d399" /> : <Copy size={14} />}
-                      <span>{copiedIndex === 1 ? 'Copied' : 'Copy'}</span>
+                      {copiedCodeIdx === 1 ? <Check size={14} color="#059669" /> : <Copy size={14} />}
+                      <span>{copiedCodeIdx === 1 ? 'Copied' : 'Copy'}</span>
                     </button>
                   </div>
                   <pre>
@@ -578,13 +859,13 @@ start http://127.0.0.1:5173
 git clone https://github.com/prranavii/NodeVox.git
 cd NodeVox
 
-# 2. Pull local SLM with Ollama
+# 2. Pull recommended local SLM in Ollama
 ollama pull qwen2.5:1.5b
 
 # 3. Install backend dependencies
 pip install -r backend/requirements.txt
 
-# 4. Start backend server (Port 8000)
+# 4. Start FastAPI backend server (Port 8000)
 python -m uvicorn backend.main:app --reload --port 8000
 
 # 5. In a second terminal, start frontend canvas (Port 5173)
@@ -594,20 +875,21 @@ npm run dev`}</code>
                   </pre>
                 </div>
               ) : (
-                <div className="cli-code-block">
-                  <div className="cli-code-top">
-                    <span className="cli-lang">Bash</span>
+                <div className="terminal-code-block">
+                  <div className="terminal-actions">
+                    <span className="terminal-shell-label">Bash</span>
                     <button
-                      className="cli-copy-btn"
+                      type="button"
+                      className="terminal-copy-btn"
                       onClick={() =>
-                        handleCopyCode(
-                          `# 1. Clone repository\ngit clone https://github.com/prranavii/NodeVox.git\ncd NodeVox\n\n# 2. Pull local SLM with Ollama\nollama pull qwen2.5:1.5b\n\n# 3. Install backend dependencies & eSpeak-NG\nsudo apt-get install -y espeak-ng\npip install -r backend/requirements.txt\n\n# 4. Start backend server\npython3 -m uvicorn backend.main:app --reload --port 8000\n\n# 5. In another terminal, start frontend\ncd frontend && npm install && npm run dev`,
+                        handleCopy(
+                          `# 1. Clone repository\ngit clone https://github.com/prranavii/NodeVox.git\ncd NodeVox\n\n# 2. Pull local SLM in Ollama\nollama pull qwen2.5:1.5b\n\n# 3. Install eSpeak-NG and backend dependencies\nsudo apt-get install -y espeak-ng\npip install -r backend/requirements.txt\n\n# 4. Start FastAPI backend\npython3 -m uvicorn backend.main:app --reload --port 8000\n\n# 5. In another terminal, start frontend\ncd frontend && npm install && npm run dev`,
                           2
                         )
                       }
                     >
-                      {copiedIndex === 2 ? <Check size={14} color="#34d399" /> : <Copy size={14} />}
-                      <span>{copiedIndex === 2 ? 'Copied' : 'Copy'}</span>
+                      {copiedCodeIdx === 2 ? <Check size={14} color="#059669" /> : <Copy size={14} />}
+                      <span>{copiedCodeIdx === 2 ? 'Copied' : 'Copy'}</span>
                     </button>
                   </div>
                   <pre>
@@ -615,14 +897,14 @@ npm run dev`}</code>
 git clone https://github.com/prranavii/NodeVox.git
 cd NodeVox
 
-# 2. Pull local SLM with Ollama
+# 2. Pull recommended local SLM in Ollama
 ollama pull qwen2.5:1.5b
 
-# 3. Install backend dependencies & eSpeak-NG
+# 3. Install eSpeak-NG and backend dependencies
 sudo apt-get install -y espeak-ng
 pip install -r backend/requirements.txt
 
-# 4. Start backend server (Port 8000)
+# 4. Start FastAPI backend server (Port 8000)
 python3 -m uvicorn backend.main:app --reload --port 8000
 
 # 5. In a second terminal, start frontend canvas (Port 5173)
@@ -632,25 +914,25 @@ cd frontend && npm install && npm run dev`}</code>
               )}
             </div>
 
-            <div className="cli-card-footer">
+            <div className="cli-card-footer-links">
               <a
                 href="https://github.com/prranavii/NodeVox/releases"
                 target="_blank"
                 rel="noreferrer"
-                className="releases-link-btn"
+                className="cli-footer-link"
               >
                 <Download size={14} />
-                <span>View GitHub Releases (.zip archive)</span>
+                <span>Download GitHub Releases (.zip archive)</span>
                 <ExternalLink size={13} />
               </a>
               <a
                 href="https://github.com/prranavii/NodeVox"
                 target="_blank"
                 rel="noreferrer"
-                className="releases-link-btn secondary"
+                className="cli-footer-link"
               >
                 <FileCode size={14} />
-                <span>GitHub Repository & Docs</span>
+                <span>GitHub Repository & Documentation</span>
                 <ExternalLink size={13} />
               </a>
             </div>
@@ -659,37 +941,49 @@ cd frontend && npm install && npm run dev`}</code>
       </section>
 
       {/* Footer */}
-      <footer className="landing-footer">
-        <div className="landing-footer-container">
-          <div className="footer-brand">
-            <div className="logo-badge">
-              <Sparkles size={16} color="#ffffff" />
+      <footer className="site-footer">
+        <div className="section-container">
+          <div className="footer-inner">
+            <div className="footer-brand">
+              <div className="nav-logo" onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })}>
+                <div className="nav-logo-icon">
+                  <Sparkles size={15} color="#ffffff" />
+                </div>
+                <span className="nav-logo-text">NodeVox</span>
+              </div>
+              <span className="footer-tagline">100% Local & Sovereign Architecture Modeling</span>
             </div>
-            <span className="footer-title">NodeVox</span>
-            <span className="footer-tag">Open Source & Local First</span>
+
+            <div className="footer-links-group">
+              <a href="https://github.com/prranavii/NodeVox" target="_blank" rel="noreferrer">
+                GitHub
+              </a>
+              <a href="https://github.com/prranavii/NodeVox/blob/main/README.md" target="_blank" rel="noreferrer">
+                Docs
+              </a>
+              <a href="https://github.com/prranavii/NodeVox/releases" target="_blank" rel="noreferrer">
+                Releases
+              </a>
+              <a href="https://github.com/prranavii/NodeVox/issues" target="_blank" rel="noreferrer">
+                Issues
+              </a>
+            </div>
+
+            <div className="footer-cta-col">
+              <button
+                type="button"
+                onClick={() => onLaunchStudio()}
+                className="footer-launch-pill"
+              >
+                <span>Launch Studio</span>
+                <ArrowRight size={14} />
+              </button>
+            </div>
           </div>
 
-          <div className="footer-links">
-            <a href="https://github.com/prranavii/NodeVox" target="_blank" rel="noreferrer">
-              GitHub
-            </a>
-            <a href="https://github.com/prranavii/NodeVox/blob/main/README.md" target="_blank" rel="noreferrer">
-              Documentation
-            </a>
-            <a href="https://github.com/prranavii/NodeVox/issues" target="_blank" rel="noreferrer">
-              Issues
-            </a>
+          <div className="footer-bottom-bar">
+            <span>NodeVox • Local SLM System Design Partner • MIT License • Built with React Flow, Dagre, Ollama & Kokoro</span>
           </div>
-
-          <div className="footer-cta">
-            <button onClick={() => onLaunchStudio()} className="footer-launch-btn">
-              <span>Launch Studio Canvas</span>
-              <ArrowRight size={14} />
-            </button>
-          </div>
-        </div>
-        <div className="footer-bottom-line">
-          <span>NodeVox • Built with React Flow, Dagre, Ollama, faster-whisper, and Kokoro TTS.</span>
         </div>
       </footer>
     </div>

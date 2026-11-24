@@ -1378,7 +1378,7 @@ function DiagramCanvas() {
   }
 
   return (
-    <div className="nodevox-app">
+    <div className="nodevox-app studio-shell">
       {/* Header Bar */}
       <header className="nodevox-header">
         <div className="brand-section">
