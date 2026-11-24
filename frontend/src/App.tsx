@@ -673,7 +673,11 @@ function DiagramCanvas() {
         target: e.target,
         label: e.label || '',
         animated: true,
-        style: { stroke: '#38bdf8', strokeWidth: 2 },
+        style: { stroke: '#94a3b8', strokeWidth: 2 },
+        labelStyle: { fill: '#111315', fontWeight: 600, fontSize: 12 },
+        labelBgStyle: { fill: '#ffffff', stroke: '#e2e8f0', strokeWidth: 1 },
+        labelBgPadding: [6, 4],
+        labelBgBorderRadius: 6,
       }));
 
       applyLayout(rawNodes, rawEdges);
@@ -899,7 +903,11 @@ function DiagramCanvas() {
                           target: e.target,
                           label: e.label || '',
                           animated: true,
-                          style: { stroke: '#38bdf8', strokeWidth: 2 },
+                          style: { stroke: '#94a3b8', strokeWidth: 2 },
+                          labelStyle: { fill: '#111315', fontWeight: 600, fontSize: 12 },
+                          labelBgStyle: { fill: '#ffffff', stroke: '#e2e8f0', strokeWidth: 1 },
+                          labelBgPadding: [6, 4],
+                          labelBgBorderRadius: 6,
                         })),
                         updatedAt: Date.now(),
                       }
@@ -1456,12 +1464,6 @@ function DiagramCanvas() {
           {micError && (
             <div
               className="status-pill error"
-              style={{
-                borderColor: 'rgba(239, 68, 68, 0.5)',
-                color: '#f87171',
-                fontSize: '0.75rem',
-                cursor: 'pointer',
-              }}
               title={micError}
             >
               ⚠ Mic Issue
@@ -1470,21 +1472,6 @@ function DiagramCanvas() {
 
           <div
             className={`status-pill ws-${wsStatus}`}
-            style={{
-              borderColor:
-                wsStatus === 'connected'
-                  ? 'rgba(52, 211, 153, 0.4)'
-                  : wsStatus === 'connecting'
-                  ? 'rgba(251, 191, 36, 0.4)'
-                  : 'rgba(239, 68, 68, 0.4)',
-              color:
-                wsStatus === 'connected'
-                  ? '#34d399'
-                  : wsStatus === 'connecting'
-                  ? '#fbbf24'
-                  : '#f87171',
-              fontSize: '0.75rem',
-            }}
             title={
               wsStatus === 'connected'
                 ? `Connected to ${WS_BACKEND_URL}`
@@ -1676,27 +1663,21 @@ function DiagramCanvas() {
             onEdgesChange={onEdgesChange}
             nodeTypes={nodeTypes}
             fitView
-            colorMode="dark"
+            colorMode="light"
             proOptions={{ hideAttribution: true }}
           >
-            <Background color="#1e293b" gap={20} size={1.5} variant={BackgroundVariant.Dots} />
+            <Background color="#CBD5E1" gap={24} size={1.2} variant={BackgroundVariant.Dots} style={{ backgroundColor: '#FAF9F6' }} />
             <Controls position="bottom-left" />
             <MiniMap
               position="bottom-left"
-              nodeColor={(n) => {
-                const cat = (n.data?.category as string) || 'service';
-                if (cat === 'database') return '#34d399';
-                if (cat === 'cache') return '#fbbf24';
-                if (cat === 'queue') return '#fb923c';
-                if (cat === 'api' || cat === 'gateway') return '#a855f7';
-                return '#38bdf8';
-              }}
-              maskColor="rgba(10, 14, 23, 0.75)"
+              nodeColor="#141619"
+              maskColor="rgba(250, 249, 246, 0.75)"
               style={{
-                background: '#0f172a',
-                border: '1px solid rgba(255, 255, 255, 0.1)',
+                background: '#FFFFFF',
+                border: '1px solid #E5E7EB',
                 borderRadius: 8,
                 marginBottom: 44,
+                boxShadow: '0 4px 12px rgba(17, 19, 21, 0.05)',
               }}
             />
           </ReactFlow>
