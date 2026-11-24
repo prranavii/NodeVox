@@ -1142,23 +1142,51 @@ html, body {
 }
 
 .msg-replay-btn {
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 6px;
   font-size: 0.72rem;
-  color: #525866;
-  background: #F4F2EC;
-  border: 1px solid #E5E7EB;
-  padding: 3px 8px;
-  border-radius: 4px;
-  cursor: pointer;
-  transition: all 0.2s ease;
+  font-weight: 600;
+  color: #111315;
+  background: #FFFFFF;
+  border: 1px solid #CBD5E1;
+  padding: 4px 10px;
+  border-radius: 6px;
+  cursor: pointer !important;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.04);
+  transition: all 0.15s ease;
 }
 
 .msg-replay-btn:hover {
-  background: #FFFFFF;
-  color: #111315;
-  border-color: #CBD5E1;
+  background: #F8FAFC;
+  color: #D97706;
+  border-color: #D97706;
+}
+
+.msg-replay-btn:active {
+  transform: scale(0.97);
+}
+
+.msg-replay-btn.active-speaking {
+  color: #D97706;
+  border-color: #D97706;
+  background: #FFFBEB;
+}
+
+.msg-replay-btn:disabled {
+  opacity: 0.65;
+  cursor: wait !important;
+}
+
+.msg-speaker-icon-btn.active-speaking {
+  color: #D97706;
+  background: #FFFBEB;
+  border-color: #D97706;
+}
+
+.msg-speaker-icon-btn:disabled {
+  opacity: 0.65;
+  cursor: wait !important;
 }
 
 /* Typing Indicator */

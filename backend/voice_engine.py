@@ -25,7 +25,7 @@ try:
 except ImportError:
     sf = None
 
-from backend.diagram_state import DiagramState, OLLAMA_TOOLS
+from backend.diagram_state import DiagramState, OLLAMA_TOOLS, _sanitize_id
 
 logger = logging.getLogger("nodevox.voice_engine")
 logging.basicConfig(level=logging.INFO)
@@ -350,40 +350,203 @@ class OllamaAgent:
             "available_models": [],
         }
 
+    @staticmethod
+    def _resolve_node_id(identifier: str, diagram: DiagramState) -> str:
+        """Resolves a node reference by exact ID, sanitized ID, or fuzzy label match."""
+        raw = str(identifier or "").strip()
+        if not raw:
+            return ""
+        # 1. Exact ID match
+        if raw in diagram.nodes:
+            return raw
+        # 2. Sanitized ID match
+        clean_id = _sanitize_id(raw)
+        if clean_id in diagram.nodes:
+            return clean_id
+        # 3. Label match (exact or substring)
+        raw_lower = raw.lower()
+        for nid, node in diagram.nodes.items():
+            if node.label.lower() == raw_lower or nid.lower() == raw_lower:
+                return nid
+        for nid, node in diagram.nodes.items():
+            if raw_lower in node.label.lower() or raw_lower in nid.lower():
+                return nid
+        # 4. Reverse containment (e.g. "front end component" matches "front end" or "frontend")
+        for nid, node in diagram.nodes.items():
+            nl = node.label.lower()
+            ni = nid.lower()
+            if (len(nl) >= 3 and nl in raw_lower) or (len(ni) >= 3 and ni in raw_lower):
+                return nid
+
+        # 5. Common architectural synonyms
+        if any(w in raw_lower for w in ("frontend", "front end", "client", "ui", "web app")):
+            for nid in diagram.nodes:
+                if any(w in nid for w in ("front", "client", "ui")):
+                    return nid
+        if any(w in raw_lower for w in ("backend", "back end", "server", "microservice")):
+            for nid in diagram.nodes:
+                if any(w in nid for w in ("back", "server", "service")):
+                    return nid
+        if any(w in raw_lower for w in ("api gateway", "gateway", "api")):
+            for nid in diagram.nodes:
+                if any(w in nid for w in ("gateway", "api")):
+                    return nid
+        if any(w in raw_lower for w in ("database", "db", "postgres", "mysql", "mongo")):
+            for nid in diagram.nodes:
+                if any(w in nid for w in ("data", "db", "sql", "postgres", "mongo")):
+                    return nid
+        if any(w in raw_lower for w in ("cache", "redis", "memcached")):
+            for nid in diagram.nodes:
+                if any(w in nid for w in ("cache", "redis")):
+                    return nid
+
+        return clean_id
+
     def _execute_tool(self, name: str, args: dict, diagram: DiagramState) -> Tuple[str, str]:
         """
-        Executes a single tool on diagram and returns (tool_result_str, natural_action_summary).
+        Executes a single tool on diagram with parameter alias normalization and returns (tool_result_str, natural_action_summary).
         """
         if not isinstance(args, dict):
             return "Invalid arguments", ""
 
-        if name == "add_or_update_node":
-            node_id = str(args.get("node_id") or "").strip()
-            label = str(args.get("label") or node_id).strip()
-            category = str(args.get("category") or "service").strip()
+        norm_name = str(name or "").strip().lower()
+
+        if norm_name in ("add_or_update_node", "add_node", "update_node"):
+            node_id = str(
+                args.get("node_id")
+                or args.get("id")
+                or args.get("name")
+                or args.get("label")
+                or args.get("key")
+                or args.get("identifier")
+                or ""
+            ).strip()
+            label = str(
+                args.get("label")
+                or args.get("name")
+                or args.get("title")
+                or args.get("display_name")
+                or node_id
+            ).strip()
+            category = str(
+                args.get("category")
+                or args.get("type")
+                or args.get("cat")
+                or args.get("kind")
+                or args.get("component_type")
+                or "service"
+            ).strip()
             if not node_id:
                 node_id = label.lower().replace(" ", "_")
             result = diagram.add_or_update_node(node_id=node_id, label=label, category=category)
             summary = f"Added {label}"
             return result, summary
 
-        elif name == "connect_nodes":
-            src = str(args.get("source_id") or "").strip()
-            dst = str(args.get("target_id") or "").strip()
-            edge_lbl = str(args.get("label") or "").strip()
+        elif norm_name in ("connect_nodes", "connect", "add_edge", "link_nodes", "chain_nodes", "connect_chain"):
+            # Check for multi-step chain parameter: e.g. chain=["frontend", "api", "backend"] or nodes=["A", "B", "C"]
+            chain = args.get("chain") or args.get("nodes") or args.get("path") or args.get("steps")
+            if isinstance(chain, list) and len(chain) >= 2:
+                results = []
+                summaries = []
+                for i in range(len(chain) - 1):
+                    src_item = str(chain[i]).strip()
+                    dst_item = str(chain[i + 1]).strip()
+                    src_id = self._resolve_node_id(src_item, diagram) or _sanitize_id(src_item)
+                    dst_id = self._resolve_node_id(dst_item, diagram) or _sanitize_id(dst_item)
+                    res = diagram.connect_nodes(source_id=src_id, target_id=dst_id, label=str(args.get("label") or ""))
+                    results.append(res)
+                    src_lbl = diagram.nodes[src_id].label if src_id in diagram.nodes else src_id
+                    dst_lbl = diagram.nodes[dst_id].label if dst_id in diagram.nodes else dst_id
+                    summaries.append(f"Connected {src_lbl} to {dst_lbl}")
+                return "; ".join(results), ", ".join(summaries)
+
+            src_raw = str(
+                args.get("source_id")
+                or args.get("source")
+                or args.get("from")
+                or args.get("src")
+                or args.get("origin")
+                or args.get("start")
+                or args.get("source_node")
+                or ""
+            ).strip()
+            dst_raw = str(
+                args.get("target_id")
+                or args.get("target")
+                or args.get("to")
+                or args.get("dst")
+                or args.get("destination")
+                or args.get("end")
+                or args.get("target_node")
+                or ""
+            ).strip()
+            via_raw = str(
+                args.get("via")
+                or args.get("in_between")
+                or args.get("between")
+                or args.get("through")
+                or args.get("intermediate")
+                or args.get("middle")
+                or args.get("middleware")
+                or args.get("gateway")
+                or ""
+            ).strip()
+            edge_lbl = str(
+                args.get("label")
+                or args.get("edge_label")
+                or args.get("protocol")
+                or args.get("name")
+                or ""
+            ).strip()
+
+            # Check if source_id or target_id itself contains chain syntax: "A -> B -> C"
+            if not via_raw and ("->" in src_raw or "->" in dst_raw):
+                full_chain_str = f"{src_raw} -> {dst_raw}" if ("->" in src_raw and "->" in dst_raw) else (src_raw if "->" in src_raw else dst_raw)
+                parts = [p.strip() for p in full_chain_str.split("->") if p.strip()]
+                if len(parts) >= 2:
+                    return self._execute_tool("connect_nodes", {"chain": parts, "label": edge_lbl}, diagram)
+
+            # If middle / via node is provided:
+            if via_raw:
+                src = self._resolve_node_id(src_raw, diagram) or _sanitize_id(src_raw)
+                via = self._resolve_node_id(via_raw, diagram) or _sanitize_id(via_raw)
+                dst = self._resolve_node_id(dst_raw, diagram) or _sanitize_id(dst_raw)
+
+                # Ensure intermediate node has a nice category if newly created
+                if via not in diagram.nodes:
+                    cat = "gateway" if any(w in via_raw.lower() for w in ("api", "gateway", "proxy")) else "service"
+                    diagram.add_or_update_node(node_id=via, label=via_raw.replace("_", " ").title(), category=cat)
+
+                res1 = diagram.connect_nodes(source_id=src, target_id=via, label=edge_lbl or "HTTP/REST")
+                res2 = diagram.connect_nodes(source_id=via, target_id=dst, label=edge_lbl or "Proxy/gRPC")
+                src_lbl = diagram.nodes[src].label if src in diagram.nodes else src
+                via_lbl = diagram.nodes[via].label if via in diagram.nodes else via
+                dst_lbl = diagram.nodes[dst].label if dst in diagram.nodes else dst
+                return f"{res1}; {res2}", f"Connected {src_lbl} to {via_lbl} and {via_lbl} to {dst_lbl}"
+
+            src = self._resolve_node_id(src_raw, diagram)
+            dst = self._resolve_node_id(dst_raw, diagram)
+
             result = diagram.connect_nodes(source_id=src, target_id=dst, label=edge_lbl)
             src_lbl = diagram.nodes[src].label if src in diagram.nodes else src
             dst_lbl = diagram.nodes[dst].label if dst in diagram.nodes else dst
             summary = f"Connected {src_lbl} to {dst_lbl}"
             return result, summary
 
-        elif name == "remove_node":
-            node_id = str(args.get("node_id") or "").strip()
+        elif norm_name in ("remove_node", "delete_node"):
+            node_id_raw = str(
+                args.get("node_id")
+                or args.get("id")
+                or args.get("name")
+                or args.get("label")
+                or ""
+            ).strip()
+            node_id = self._resolve_node_id(node_id_raw, diagram)
             result = diagram.remove_node(node_id=node_id)
             summary = f"Removed {node_id}"
             return result, summary
 
-        elif name == "reset_diagram":
+        elif norm_name in ("reset_diagram", "clear_diagram", "clear_canvas", "reset"):
             result = diagram.reset_diagram()
             summary = "Reset diagram"
             return result, summary
@@ -391,27 +554,126 @@ class OllamaAgent:
         return "Unknown tool", ""
 
     def _extract_tools_from_text(self, text: str) -> List[Tuple[str, dict]]:
-        """Parses any raw JSON tool calls embedded directly in text content."""
+        """
+        Parses JSON tool calls, graph structures, or markdown code blocks
+        embedded in model text content by local SLMs.
+        """
         found: List[Tuple[str, dict]] = []
         if not text:
             return found
 
-        pattern = r'\{[^{}]*"(?:name|function)"\s*:\s*"(?:add_or_update_node|connect_nodes|remove_node|reset_diagram)"[^{}]*\}'
-        for match in re.finditer(pattern, text):
+        candidates: List[str] = []
+
+        # 1. Search for markdown code blocks (e.g. ```json ... ```)
+        code_blocks = re.findall(r'```(?:json)?\s*([\s\S]*?)\s*```', text, re.IGNORECASE)
+        candidates.extend(code_blocks)
+        # Strip code blocks to avoid duplicate scanning in raw text
+        remaining_text = re.sub(r'```(?:json)?[\s\S]*?```', ' ', text, flags=re.IGNORECASE)
+
+        # 2. Search for <tool_call>...</tool_call> or <tools>...</tools>
+        xml_tools = re.findall(r'<(?:tool_call|tools|tool)>\s*([\s\S]*?)\s*</(?:tool_call|tools|tool)>', remaining_text, re.IGNORECASE)
+        candidates.extend(xml_tools)
+        remaining_text = re.sub(r'<(?:tool_call|tools|tool)>[\s\S]*?</(?:tool_call|tools|tool)>', ' ', remaining_text, flags=re.IGNORECASE)
+
+        # 3. Scan for balanced top-level JSON objects/arrays directly in remaining text
+        def find_json_segments(s: str) -> List[str]:
+            segments: List[str] = []
+            depth = 0
+            start = -1
+            in_str = False
+            escape = False
+            for i, c in enumerate(s):
+                if c == '"' and not escape:
+                    in_str = not in_str
+                elif not in_str:
+                    if c in ('{', '['):
+                        if depth == 0:
+                            start = i
+                        depth += 1
+                    elif c in ('}', ']'):
+                        if depth > 0:
+                            depth -= 1
+                            if depth == 0 and start != -1:
+                                segments.append(s[start:i+1])
+                                start = -1
+                if c == '\\' and not escape:
+                    escape = True
+                else:
+                    escape = False
+            return segments
+
+        candidates.extend(find_json_segments(remaining_text))
+
+        for cand in candidates:
+            cand_str = cand.strip()
+            if not cand_str:
+                continue
             try:
-                item = json.loads(match.group(0))
-                name = item.get("name") or item.get("function")
-                args = item.get("parameters") or item.get("arguments") or item.get("args") or {k: v for k, v in item.items() if k not in ("name", "function")}
-                if name and isinstance(args, dict):
-                    found.append((name, args))
+                data = json.loads(cand_str)
             except Exception:
-                pass
+                try:
+                    cleaned_cand = re.sub(r',\s*([\]}])', r'\1', cand_str)
+                    data = json.loads(cleaned_cand)
+                except Exception:
+                    continue
+
+            items = data if isinstance(data, list) else [data]
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+
+                # Check graph format: {"nodes": [...], "edges": [...]}
+                if "nodes" in item or "edges" in item:
+                    for n in item.get("nodes", []):
+                        if isinstance(n, dict):
+                            found.append(("add_or_update_node", {
+                                "node_id": n.get("id") or n.get("node_id") or n.get("name"),
+                                "label": n.get("label") or n.get("name") or n.get("id"),
+                                "category": n.get("category") or n.get("type") or "service",
+                            }))
+                    for e in item.get("edges", []):
+                        if isinstance(e, dict):
+                            found.append(("connect_nodes", {
+                                "source_id": e.get("source") or e.get("source_id") or e.get("from") or e.get("src"),
+                                "target_id": e.get("target") or e.get("target_id") or e.get("to") or e.get("dst"),
+                                "label": e.get("label") or e.get("protocol") or "",
+                                "via": e.get("via") or e.get("in_between") or e.get("between") or "",
+                                "chain": e.get("chain") or e.get("nodes") or None,
+                            }))
+                    continue
+
+                # Check chain structure: {"chain": ["A", "B", "C"]}
+                if "chain" in item and isinstance(item["chain"], list):
+                    found.append(("connect_nodes", {"chain": item["chain"]}))
+                    continue
+
+                # Check standard tool structure: {"name": "...", "arguments"|"parameters": {...}}
+                name = item.get("name") or item.get("function") or item.get("tool") or item.get("action")
+                if isinstance(name, dict):
+                    name = name.get("name")
+
+                args = (
+                    item.get("parameters")
+                    or item.get("arguments")
+                    or item.get("args")
+                    or item.get("params")
+                )
+                if not args or not isinstance(args, dict):
+                    args = {k: v for k, v in item.items() if k not in ("name", "function", "tool", "action", "type")}
+
+                if name and isinstance(name, str):
+                    found.append((name, args))
+                elif "node_id" in item or "category" in item:
+                    found.append(("add_or_update_node", item))
+                elif ("source_id" in item or "source" in item or "from" in item) and ("target_id" in item or "target" in item or "to" in item):
+                    found.append(("connect_nodes", item))
+
         return found
 
     def _fallback_extract_entities(self, user_text: str, model_reply: str, diagram: DiagramState) -> List[str]:
         """
-        Fallback parser: When the local SLM generates conversational text acknowledging architecture
-        components without issuing formal tool_calls, extract and apply the components to diagram.
+        Fallback parser: When local SLM generates conversational text acknowledging architecture
+        components without issuing formal tool_calls, extract and apply components and multi-step chains.
         """
         combined = f"{user_text} {model_reply}".lower()
         actions: List[str] = []
@@ -421,50 +683,95 @@ class OllamaAgent:
             diagram.reset_diagram()
             return ["Reset diagram"]
 
-        # Known architectural entities map: (pattern, id, label, category, description)
+        # Known architectural entities map: (pattern, id, label, category)
         known_components = [
-            (r"\bfrontend\b|\bclient\b|\bweb app\b|\breact\b", "frontend", "Frontend UI", "client", "Client Web Application"),
-            (r"\bapi gateway\b|\bgateway\b|\bapi\b", "api_gateway", "API Gateway", "gateway", "API Gateway & Router"),
-            (r"\bbackend\b|\bserver\b|\bmicroservice\b|\bbackend api\b", "backend", "Backend Service", "service", "Backend Application Service"),
-            (r"\bdatabase\b|\bpostgres\b|\bmysql\b|\bmongo\b|\bdb\b", "database", "Database", "database", "Primary Relational/NoSQL Database"),
-            (r"\bcache\b|\bredis\b|\bmemcached\b", "cache", "Redis Cache", "cache", "In-Memory Data Cache"),
-            (r"\bqueue\b|\bkafka\b|\brabbitmq\b|\bsqs\b", "queue", "Message Queue", "queue", "Asynchronous Event Queue"),
-            (r"\bauth\b|\bauthentication\b|\boauth\b", "auth", "Auth Service", "auth", "Identity & Auth Service"),
-            (r"\bstorage\b|\bs3\b|\bbucket\b", "storage", "Object Storage", "storage", "Cloud Object Storage"),
+            (r"\bfrontend\b|\bfront end\b|\bclient\b|\bweb app\b|\breact\b|\bui\b", "frontend", "Frontend UI", "client"),
+            (r"\bapi gateway\b|\bgateway\b|\bapi\b|\bapi component\b", "api_gateway", "API Gateway", "gateway"),
+            (r"\bbackend\b|\bback end\b|\bserver\b|\bmicroservice\b|\bbackend api\b|\bbackend component\b", "backend", "Backend Service", "service"),
+            (r"\bdatabase\b|\bpostgres\b|\bmysql\b|\bmongo\b|\bdb\b", "database", "Database", "database"),
+            (r"\bcache\b|\bredis\b|\bmemcached\b", "cache", "Redis Cache", "cache"),
+            (r"\bqueue\b|\bkafka\b|\brabbitmq\b|\bsqs\b", "queue", "Message Queue", "queue"),
+            (r"\bauth\b|\bauthentication\b|\boauth\b", "auth", "Auth Service", "auth"),
+            (r"\bstorage\b|\bs3\b|\bbucket\b", "storage", "Object Storage", "storage"),
         ]
 
-        added_nodes: List[str] = []
-        for pattern, node_id, label, cat, desc in known_components:
+        added_or_existing: List[str] = []
+        for pattern, node_id, label, cat in known_components:
             if re.search(pattern, combined):
-                diagram.add_or_update_node(node_id, label, cat, desc)
-                added_nodes.append(node_id)
-                actions.append(f"Added {label}")
+                resolved_id = self._resolve_node_id(node_id, diagram)
+                if resolved_id not in diagram.nodes:
+                    diagram.add_or_update_node(node_id=node_id, label=label, category=cat)
+                    actions.append(f"Added {label}")
+                    added_or_existing.append(node_id)
+                else:
+                    added_or_existing.append(resolved_id)
 
-        # Derive logical connections if multiple components exist
-        if "frontend" in added_nodes and "api_gateway" in added_nodes:
-            diagram.connect_nodes("frontend", "api_gateway", "HTTP/REST")
+        # Multi-step sandwich / chaining support:
+        # e.g., "connect frontend with backend with api in between"
+        has_fe = "frontend" in added_or_existing or any("front" in nid for nid in diagram.nodes)
+        has_gw = "api_gateway" in added_or_existing or any("gateway" in nid or "api" in nid for nid in diagram.nodes)
+        has_be = "backend" in added_or_existing or any("back" in nid for nid in diagram.nodes)
+
+        fe_id = self._resolve_node_id("frontend", diagram) or "frontend"
+        gw_id = self._resolve_node_id("api_gateway", diagram) or "api_gateway"
+        be_id = self._resolve_node_id("backend", diagram) or "backend"
+
+        is_sandwich = any(k in user_text.lower() for k in ("in between", "between", "via api", "through api", "through gateway", "via gateway", "middle"))
+
+        if has_fe and has_gw and has_be and is_sandwich:
+            diagram.connect_nodes(fe_id, gw_id, "HTTP/REST")
             actions.append("Connected Frontend to API Gateway")
-        if "api_gateway" in added_nodes and "backend" in added_nodes:
-            diagram.connect_nodes("api_gateway", "backend", "gRPC/Proxy")
+            diagram.connect_nodes(gw_id, be_id, "gRPC/Proxy")
             actions.append("Connected API Gateway to Backend Service")
-        elif "frontend" in added_nodes and "backend" in added_nodes and "api_gateway" not in added_nodes:
-            diagram.connect_nodes("frontend", "backend", "HTTPS/REST")
-            actions.append("Connected Frontend to Backend Service")
+        else:
+            if has_fe and has_gw:
+                diagram.connect_nodes(fe_id, gw_id, "HTTP/REST")
+                actions.append("Connected Frontend to API Gateway")
+            if has_gw and has_be:
+                diagram.connect_nodes(gw_id, be_id, "gRPC/Proxy")
+                actions.append("Connected API Gateway to Backend Service")
+            elif has_fe and has_be and not has_gw:
+                diagram.connect_nodes(fe_id, be_id, "HTTPS/REST")
+                actions.append("Connected Frontend to Backend Service")
 
-        if "backend" in added_nodes and "database" in added_nodes:
-            diagram.connect_nodes("backend", "database", "TCP/Pool")
-            actions.append("Connected Backend to Database")
-        elif "database" in added_nodes and "backend" in diagram.nodes:
-            diagram.connect_nodes("backend", "database", "TCP/Pool")
+        has_db = "database" in added_or_existing or any("database" in nid or "db" in nid for nid in diagram.nodes)
+        if has_be and has_db:
+            db_id = self._resolve_node_id("database", diagram) or "database"
+            diagram.connect_nodes(be_id, db_id, "TCP/Pool")
             actions.append("Connected Backend to Database")
 
-        if "backend" in added_nodes and "cache" in added_nodes:
-            diagram.connect_nodes("backend", "cache", "TCP/Memory")
+        has_cache = "cache" in added_or_existing or any("cache" in nid or "redis" in nid for nid in diagram.nodes)
+        if has_be and has_cache:
+            cache_id = self._resolve_node_id("cache", diagram) or "cache"
+            diagram.connect_nodes(be_id, cache_id, "TCP/Memory")
             actions.append("Connected Backend to Cache")
 
-        if "backend" in added_nodes and "queue" in added_nodes:
-            diagram.connect_nodes("backend", "queue", "Pub/Sub")
+        has_queue = "queue" in added_or_existing or any("queue" in nid or "kafka" in nid for nid in diagram.nodes)
+        if has_be and has_queue:
+            queue_id = self._resolve_node_id("queue", diagram) or "queue"
+            diagram.connect_nodes(be_id, queue_id, "Pub/Sub")
             actions.append("Connected Backend to Queue")
+
+        # Generalized chain detection: e.g. "connect X with Z with Y in between"
+        sandwich_match = re.search(
+            r"connect\s+(?:the\s+)?([a-zA-Z0-9_\-\s]+?)\s+(?:with|to|and)\s+(?:the\s+)?([a-zA-Z0-9_\-\s]+?)\s+(?:with|via|through|having)\s+(?:the\s+)?([a-zA-Z0-9_\-\s]+?)\s+in\s+between",
+            user_text,
+            re.IGNORECASE
+        )
+        if sandwich_match and not (has_fe and has_gw and has_be):
+            c1_raw = sandwich_match.group(1).strip()
+            c2_raw = sandwich_match.group(2).strip()
+            c_mid_raw = sandwich_match.group(3).strip()
+            c1_id = self._resolve_node_id(c1_raw, diagram) or _sanitize_id(c1_raw)
+            c2_id = self._resolve_node_id(c2_raw, diagram) or _sanitize_id(c2_raw)
+            cmid_id = self._resolve_node_id(c_mid_raw, diagram) or _sanitize_id(c_mid_raw)
+            diagram.connect_nodes(c1_id, cmid_id, "HTTP/REST")
+            diagram.connect_nodes(cmid_id, c2_id, "Proxy")
+            c1_lbl = diagram.nodes[c1_id].label if c1_id in diagram.nodes else c1_id
+            cmid_lbl = diagram.nodes[cmid_id].label if cmid_id in diagram.nodes else cmid_id
+            c2_lbl = diagram.nodes[c2_id].label if c2_id in diagram.nodes else c2_id
+            actions.append(f"Connected {c1_lbl} to {cmid_lbl}")
+            actions.append(f"Connected {cmid_lbl} to {c2_lbl}")
 
         return actions
 
@@ -525,6 +832,10 @@ class OllamaAgent:
                 return f"I've updated your diagram with {items_str}. What should we add next?"
 
         if connections:
+            if len(connections) >= 2 and any("API Gateway" in c for c in connections):
+                return "I've placed the API Gateway between your frontend and backend services. What should we connect next?"
+            elif len(connections) >= 2:
+                return "I've updated the connections between your services. What's next?"
             first_conn = connections[0].replace("Connected ", "")
             parts = first_conn.split(" to ")
             if len(parts) == 2:
@@ -555,98 +866,115 @@ class OllamaAgent:
             }
         }
 
+        data = None
+        used_tools = True
         try:
             async with httpx.AsyncClient(timeout=45.0) as client:
                 res = await client.post(f"{self.host}/api/chat", json=payload)
+                if res.status_code in (400, 500) and "tools" in res.text.lower():
+                    # Local SLM might not support Ollama's native tools parameter; retry without tools
+                    logger.warning(
+                        "Ollama HTTP %d with tools payload: %s. Retrying prompt without native tools...",
+                        res.status_code, res.text[:120]
+                    )
+                    payload_no_tools = {
+                        "model": self.model,
+                        "messages": self.conversation_history,
+                        "stream": False,
+                        "options": {"temperature": 0.2}
+                    }
+                    res = await client.post(f"{self.host}/api/chat", json=payload_no_tools)
+                    used_tools = False
+
                 res.raise_for_status()
                 data = res.json()
         except httpx.HTTPStatusError as e:
-            if e.response.status_code == 404:
-                err_msg = f"Model '{self.model}' was not found in Ollama. Please run: ollama pull {self.model}"
-                logger.error(err_msg)
-                return err_msg
-            resp_text = e.response.text
-            if "unable to allocate CUDA" in resp_text or "out of memory" in resp_text.lower():
-                err_msg = f"Ollama GPU memory exhausted loading '{self.model}'. Consider switching OLLAMA_MODEL to a lighter model (e.g. 'llama3.2:3b')."
-                logger.error(err_msg)
-                return err_msg
-            logger.error("Ollama HTTP %d error: %s", e.response.status_code, resp_text)
-            return f"Ollama error: HTTP {e.response.status_code}. Check if model '{self.model}' is available."
-        except (httpx.ConnectError, httpx.ConnectTimeout) as e:
-            err_msg = f"Cannot reach Ollama at {self.host}. Please ensure Ollama is running ('ollama serve')."
-            logger.error(err_msg)
-            return err_msg
+            status = e.response.status_code
+            resp_snippet = e.response.text[:200].strip()
+            logger.error("Ollama HTTP %d error: %s (model: %s, host: %s)", status, resp_snippet, self.model, self.host)
+            if status == 404:
+                return f"Model '{self.model}' was not found in Ollama. Please run: ollama pull {self.model}"
+            elif "out of memory" in resp_snippet.lower() or "cuda" in resp_snippet.lower():
+                return f"Ollama GPU memory exhausted for '{self.model}'. Consider switching to a lighter model."
+            else:
+                return f"Ollama error (HTTP {status}): {resp_snippet[:100]}."
+        except httpx.ConnectTimeout as e:
+            logger.error("Ollama connection timed out at %s: %s", self.host, e)
+            return f"Ollama connection timed out after 45s at {self.host}."
+        except httpx.ConnectError as e:
+            logger.error("Ollama connection refused at %s: %s", self.host, e)
+            return f"Cannot reach Ollama at {self.host} (connection refused). Please ensure Ollama is running ('ollama serve')."
+        except httpx.ReadTimeout as e:
+            logger.error("Ollama read timed out for model %s: %s", self.model, e)
+            return f"Ollama timed out while waiting for a response from '{self.model}'."
         except Exception as e:
-            logger.error("Ollama API request failed: %s", e)
-            return "I couldn't reach the local Ollama instance. Please make sure Ollama is running."
+            import traceback
+            logger.error("Ollama API request failed: %s\n%s", e, traceback.format_exc())
+            return f"Ollama request failed: {str(e)[:120]}."
 
-        message = data.get("message", {})
+        if not isinstance(data, dict):
+            logger.error("Ollama returned invalid payload (non-dict): %s", data)
+            return "Ollama returned an invalid response format."
+
+        message = data.get("message")
+        if not isinstance(message, dict):
+            message = {}
+
         tool_calls = message.get("tool_calls") or []
-        content = (message.get("content") or "").strip()
+        content = str(message.get("content") or "").strip()
 
         executed_actions: List[str] = []
         diagram_changed = False
 
-        # 1. Execute formal tool_calls if returned by Ollama API
+        # 1. Execute formal tool_calls if returned natively by Ollama API
         if tool_calls:
-            self.conversation_history.append(message)
             for call in tool_calls:
-                func = call.get("function", {})
-                name = func.get("name")
-                args = func.get("arguments", {})
+                if not isinstance(call, dict):
+                    continue
+                func = call.get("function") if isinstance(call.get("function"), dict) else {}
+                name = func.get("name") or call.get("name")
+                args = func.get("arguments") or call.get("arguments") or call.get("parameters") or {}
                 if isinstance(args, str):
                     try:
                         args = json.loads(args)
                     except Exception:
                         args = {}
-                result_text, action_summary = self._execute_tool(name, args, diagram)
-                if action_summary:
-                    executed_actions.append(action_summary)
-                    diagram_changed = True
-                self.conversation_history.append({
-                    "role": "tool",
-                    "content": result_text
-                })
+                try:
+                    result_text, action_summary = self._execute_tool(str(name or ""), args, diagram)
+                    if action_summary:
+                        executed_actions.append(action_summary)
+                        diagram_changed = True
+                except Exception as tool_err:
+                    logger.warning("Error executing tool %s: %s", name, tool_err)
 
-        # 2. Check for any tool calls embedded directly as JSON in content
-        content_tools = self._extract_tools_from_text(content)
-        for name, args in content_tools:
-            result_text, action_summary = self._execute_tool(name, args, diagram)
-            if action_summary:
-                executed_actions.append(action_summary)
-                diagram_changed = True
+        # 2. Check for any tool calls embedded directly as JSON/graphs in content
+        if not diagram_changed and content:
+            content_tools = self._extract_tools_from_text(content)
+            for name, args in content_tools:
+                try:
+                    result_text, action_summary = self._execute_tool(name, args, diagram)
+                    if action_summary:
+                        executed_actions.append(action_summary)
+                        diagram_changed = True
+                except Exception as tool_err:
+                    logger.warning("Error executing content tool %s: %s", name, tool_err)
 
         # 2b. Fallback: If SLM spoke about components without calling tools, extract entities deterministically
         if not diagram_changed:
-            fallback_actions = self._fallback_extract_entities(user_text, content, diagram)
-            if fallback_actions:
-                executed_actions.extend(fallback_actions)
-                diagram_changed = True
+            try:
+                fallback_actions = self._fallback_extract_entities(user_text, content, diagram)
+                if fallback_actions:
+                    executed_actions.extend(fallback_actions)
+                    diagram_changed = True
+            except Exception as fb_err:
+                logger.warning("Fallback entity extraction notice: %s", fb_err)
 
         if diagram_changed and on_diagram_change:
             on_diagram_change()
 
-        # 3. Follow-up turn if formal tool_calls were executed
-        if tool_calls:
-            follow_up_payload = {
-                "model": self.model,
-                "messages": self.conversation_history,
-                "stream": False,
-                "options": {"temperature": 0.3}
-            }
-            try:
-                async with httpx.AsyncClient(timeout=45.0) as client:
-                    res2 = await client.post(f"{self.host}/api/chat", json=follow_up_payload)
-                    res2.raise_for_status()
-                    data2 = res2.json()
-                    raw_reply = data2.get("message", {}).get("content", "").strip()
-            except Exception as e:
-                logger.error("Ollama follow-up call failed: %s", e)
-                raw_reply = ""
-        else:
-            raw_reply = content
+        raw_reply = content
 
-        # 4. Synthesize natural human reply (guaranteed NO raw tool JSON)
+        # 3. Synthesize natural human reply (guaranteed NO raw tool JSON)
         clean_reply = self._synthesize_natural_reply(raw_reply, executed_actions)
         clean_reply = clean_reply.replace("*", "").replace("#", "").replace("`", "").strip()
 
@@ -656,7 +984,7 @@ class OllamaAgent:
         if len(self.conversation_history) > 25:
             self.conversation_history = [self.conversation_history[0]] + self.conversation_history[-20:]
 
-        return clean_reply or "Got it."
+        return clean_reply or "Got it—I've updated the architecture diagram."
 
     def reset(self) -> None:
         self.conversation_history = [{"role": "system", "content": self.SYSTEM_PROMPT}]
@@ -681,7 +1009,7 @@ def _configure_espeak_ng() -> None:
     except Exception:
         pass
 
-    if "PHONEMIZER_ESPEAK_LIBRARY" in os.environ:
+    if "PHONEMIZER_ESPEAK_LIBRARY" in os.environ and os.path.exists(os.environ["PHONEMIZER_ESPEAK_LIBRARY"]):
         return
 
     custom_path = os.getenv("ESPEAK_LIBRARY_PATH")
@@ -695,6 +1023,8 @@ def _configure_espeak_ng() -> None:
         return
 
     if os.name == "nt":
+        import shutil
+        espeak_bin = shutil.which("espeak-ng") or shutil.which("espeak")
         common_candidates = [
             r"C:\Program Files\eSpeak NG\libespeak-ng.dll",
             r"C:\Program Files\eSpeak NG\espeak-ng.dll",
@@ -702,9 +1032,19 @@ def _configure_espeak_ng() -> None:
             r"C:\Program Files (x86)\eSpeak NG\espeak-ng.dll",
             r"C:\eSpeak NG\libespeak-ng.dll",
             r"C:\eSpeak NG\espeak-ng.dll",
+            os.path.expandvars(r"%LOCALAPPDATA%\Programs\eSpeak NG\libespeak-ng.dll"),
+            os.path.expandvars(r"%LOCALAPPDATA%\Programs\eSpeak NG\espeak-ng.dll"),
+            os.path.expandvars(r"%USERPROFILE%\scoop\apps\espeak-ng\current\libespeak-ng.dll"),
+            os.path.expandvars(r"%USERPROFILE%\scoop\apps\espeak-ng\current\espeak-ng.dll"),
+            r"C:\ProgramData\chocolatey\lib\espeak-ng\tools\libespeak-ng.dll",
         ]
+        if espeak_bin:
+            bin_dir = os.path.dirname(espeak_bin)
+            common_candidates.insert(0, os.path.join(bin_dir, "libespeak-ng.dll"))
+            common_candidates.insert(1, os.path.join(bin_dir, "espeak-ng.dll"))
+
         for candidate in common_candidates:
-            if os.path.exists(candidate):
+            if candidate and os.path.exists(candidate):
                 os.environ["PHONEMIZER_ESPEAK_LIBRARY"] = candidate
                 c_dir = os.path.dirname(candidate)
                 os.environ["PHONEMIZER_ESPEAK_PATH"] = c_dir
@@ -731,18 +1071,27 @@ class KokoroTTS:
                 logger.info("Kokoro TTS pipeline loaded successfully.")
             except Exception as e:
                 import traceback
-                logger.warning("Kokoro TTS not available (%s):\n%s", e, traceback.format_exc())
+                logger.error(
+                    "Kokoro TTS pipeline could not be loaded (%s). If on Windows, ensure espeak-ng is installed:\n%s",
+                    e,
+                    traceback.format_exc(),
+                )
                 self._pipeline = None
         return self._pipeline
 
     def synthesize_wav(self, text: str) -> Optional[bytes]:
         """Synthesizes text into 24kHz WAV audio bytes."""
-        clean_text = text.replace("*", "").replace("#", "").replace("`", "").strip()
+        clean_text = re.sub(r'[\*#`~_\[\]\(\)\{\}\<\>]', ' ', text or "").strip()
+        clean_text = re.sub(r'\s+', ' ', clean_text).strip()
         if not clean_text:
             return None
 
         pipeline = self._load_pipeline()
         if pipeline is None:
+            logger.warning(
+                "Kokoro TTS pipeline unavailable (espeak-ng not configured); skipping backend audio generation for: '%s'",
+                clean_text[:60]
+            )
             return None
 
         try:
@@ -774,5 +1123,5 @@ class KokoroTTS:
             return wav_bytes
         except Exception as e:
             import traceback
-            logger.error("Kokoro synthesis error: %s\n%s", e, traceback.format_exc())
+            logger.error("Kokoro TTS synthesis error for text '%s': %s\n%s", clean_text[:60], e, traceback.format_exc())
             return None

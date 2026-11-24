@@ -322,6 +322,8 @@ function DiagramCanvas() {
   const [agentReply, setAgentReply] = useState<string>('Ready to diagram. Speak or type your architecture.');
   const [manualText, setManualText] = useState<string>('');
   const [copied, setCopied] = useState<boolean>(false);
+  const [synthesizingMsgId, setSynthesizingMsgId] = useState<string | null>(null);
+  const [speakingMsgId, setSpeakingMsgId] = useState<string | null>(null);
 
   // View mode switcher: 'landing' (overview & local setup) or 'studio' (live canvas workspace)
   const [viewMode, setViewMode] = useState<'landing' | 'studio'>(() => {
@@ -421,6 +423,11 @@ function DiagramCanvas() {
 
   // Stop and purge queued TTS audio playback immediately (clean barge-in)
   const stopAudioPlayback = useCallback(() => {
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch {}
+    }
     audioPlayQueue.current = [];
     if (currentAudioElementRef.current) {
       try {
@@ -436,15 +443,10 @@ function DiagramCanvas() {
       } catch {}
       currentSourceNodeRef.current = null;
     }
-    if (playbackContextRef.current && playbackContextRef.current.state !== 'closed') {
-      try {
-        playbackContextRef.current.close();
-      } catch (e) {
-        // AudioContext close error ignore
-      }
-      playbackContextRef.current = null;
-    }
+    // Note: Do not close playbackContextRef.current!
+    // Closing AudioContext destroys user-gesture authorization required for smooth auto-play.
     isPlayingAudio.current = false;
+    setSpeakingMsgId(null);
     setAgentState(isMicActive ? 'listening' : 'idle');
   }, [isMicActive]);
 
@@ -517,6 +519,7 @@ function DiagramCanvas() {
   const playNextAudio = useCallback(async () => {
     if (audioPlayQueue.current.length === 0) {
       isPlayingAudio.current = false;
+      setSpeakingMsgId(null);
       setAgentState(isMicActive ? 'listening' : 'idle');
       return;
     }
@@ -563,7 +566,7 @@ function DiagramCanvas() {
       }
       const ctx = playbackContextRef.current;
       if (ctx.state === 'suspended') {
-        await ctx.resume();
+        await ctx.resume().catch(() => {});
       }
 
       // Preserve a slice copy because decodeAudioData neuters arrayBuffer on error/detach
@@ -599,8 +602,11 @@ function DiagramCanvas() {
     }
   }, [isMicActive]);
 
-  const queueAudioForPlayback = useCallback((base64Wav: string) => {
+  const queueAudioForPlayback = useCallback((base64Wav: string, msgId?: string) => {
     try {
+      if (msgId) {
+        setSpeakingMsgId(msgId);
+      }
       const binaryString = window.atob(base64Wav);
       const len = binaryString.length;
       const bytes = new Uint8Array(len);
@@ -613,26 +619,81 @@ function DiagramCanvas() {
       }
     } catch (err) {
       console.error('Failed to parse incoming audio payload:', err);
+      setSpeakingMsgId(null);
       setAgentState('idle');
     }
   }, [playNextAudio]);
 
+  const speakViaBrowserSynthesis = useCallback(
+    (text: string, msgId?: string) => {
+      if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+        setSpeakingMsgId(null);
+        setAgentState(isMicActive ? 'listening' : 'idle');
+        return;
+      }
+      try {
+        window.speechSynthesis.cancel();
+        const clean = text.replace(/[*#`_]/g, '').trim();
+        if (!clean) {
+          setSpeakingMsgId(null);
+          setAgentState(isMicActive ? 'listening' : 'idle');
+          return;
+        }
+        const utterance = new SpeechSynthesisUtterance(clean);
+        utterance.rate = 1.0;
+        utterance.pitch = 1.0;
+        utterance.onstart = () => {
+          setAgentState('speaking');
+          if (msgId) {
+            setSpeakingMsgId(msgId);
+          }
+        };
+        utterance.onend = () => {
+          setSpeakingMsgId(null);
+          setAgentState(isMicActive ? 'listening' : 'idle');
+        };
+        utterance.onerror = () => {
+          setSpeakingMsgId(null);
+          setAgentState(isMicActive ? 'listening' : 'idle');
+        };
+        window.speechSynthesis.speak(utterance);
+      } catch (err) {
+        console.warn('Browser SpeechSynthesis error:', err);
+        setSpeakingMsgId(null);
+        setAgentState(isMicActive ? 'listening' : 'idle');
+      }
+    },
+    [isMicActive]
+  );
+
   const handleReplayAudio = useCallback(
-    (audioBase64?: string) => {
+    (audioBase64?: string, msgId?: string) => {
       if (!audioBase64) return;
       stopAudioPlayback();
-      queueAudioForPlayback(audioBase64);
+      queueAudioForPlayback(audioBase64, msgId);
     },
     [queueAudioForPlayback, stopAudioPlayback]
   );
 
   const handleReplayMessage = useCallback(
     async (msg: ChatMessage) => {
+      unlockAudioContext();
       stopAudioPlayback();
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        try {
+          window.speechSynthesis.cancel();
+        } catch {}
+      }
+
+      // 1. If audio base64 is already cached on this message, play immediately!
       if (msg.audioBase64) {
-        queueAudioForPlayback(msg.audioBase64);
+        setSpeakingMsgId(msg.id);
+        queueAudioForPlayback(msg.audioBase64, msg.id);
         return;
       }
+
+      // 2. Request on-demand TTS audio from backend
+      setSynthesizingMsgId(msg.id);
       try {
         setAgentState('speaking');
         const res = await fetch(`${HTTP_BACKEND_URL}/api/tts`, {
@@ -640,22 +701,28 @@ function DiagramCanvas() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ text: msg.text }),
         });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const data = await res.json();
-        if (data.audio) {
-          setMessages((prev) =>
-            prev.map((m) => (m.id === msg.id ? { ...m, audioBase64: data.audio } : m))
-          );
-          queueAudioForPlayback(data.audio);
-        } else {
-          setAgentState(isMicActive ? 'listening' : 'idle');
+        if (res.ok) {
+          const data = await res.json();
+          if (data.audio) {
+            setMessages((prev) =>
+              prev.map((m) => (m.id === msg.id ? { ...m, audioBase64: data.audio } : m))
+            );
+            setSynthesizingMsgId(null);
+            setSpeakingMsgId(msg.id);
+            queueAudioForPlayback(data.audio, msg.id);
+            return;
+          }
         }
       } catch (err) {
-        console.warn('On-demand TTS playback error:', err);
-        setAgentState(isMicActive ? 'listening' : 'idle');
+        console.warn('Backend on-demand TTS failed, falling back to browser synthesis:', err);
+      } finally {
+        setSynthesizingMsgId(null);
       }
+
+      // 3. Fallback: Speak aloud using browser's native SpeechSynthesis
+      speakViaBrowserSynthesis(msg.text, msg.id);
     },
-    [isMicActive, queueAudioForPlayback, stopAudioPlayback]
+    [queueAudioForPlayback, speakViaBrowserSynthesis, stopAudioPlayback, unlockAudioContext]
   );
 
   // Apply automatic Dagre layout
@@ -998,6 +1065,7 @@ function DiagramCanvas() {
               data.input_mode === 'voice' || data.input_mode === 'text'
                 ? data.input_mode
                 : lastTurnModalityRef.current;
+            const newAssistantMsgId = `assistant-${Date.now()}`;
             if (data.text) {
               const friendlyReply = cleanAssistantReply(data.text);
               setAgentReply(friendlyReply);
@@ -1005,13 +1073,29 @@ function DiagramCanvas() {
               setMessages((prev) => [
                 ...prev,
                 {
-                  id: `assistant-${Date.now()}`,
+                  id: newAssistantMsgId,
                   role: 'assistant',
                   text: friendlyReply,
                   source: turnModality === 'voice' ? 'voice' : 'typed',
                   timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
                 },
               ]);
+
+              // On voice turns with speaker enabled:
+              // Backend sends Kokoro audio within 1-2s. If backend audio doesn't arrive within 2.2s,
+              // synthesize via browser SpeechSynthesis fallback so the user always hears their spoken reply!
+              if (turnModality === 'voice' && isVoiceRepliesEnabledRef.current) {
+                setTimeout(() => {
+                  setMessages((currentMsgs) => {
+                    const msg = currentMsgs.find((m) => m.id === newAssistantMsgId);
+                    if (msg && !msg.audioBase64 && !isPlayingAudio.current) {
+                      setSpeakingMsgId(msg.id);
+                      speakViaBrowserSynthesis(msg.text, msg.id);
+                    }
+                    return currentMsgs;
+                  });
+                }, 2200);
+              }
             }
             if (turnModality === 'text') {
               setAgentState(isMicActive ? 'listening' : 'idle');
@@ -1019,22 +1103,33 @@ function DiagramCanvas() {
           } else if (data.type === 'audio') {
             clearThinkingTimeout();
             if (data.data) {
-              const isVoiceTurn =
-                data.input_mode === 'voice' ||
-                (data.input_mode !== 'text' && lastTurnModalityRef.current === 'voice');
-              if (isVoiceRepliesEnabledRef.current && isVoiceTurn) {
-                queueAudioForPlayback(data.data);
+              if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+                try {
+                  window.speechSynthesis.cancel();
+                } catch {}
               }
+              let targetMsgId: string | undefined;
               setMessages((prev) => {
                 const updated = [...prev];
                 for (let i = updated.length - 1; i >= 0; i--) {
                   if (updated[i].role === 'assistant') {
                     updated[i] = { ...updated[i], audioBase64: data.data };
+                    targetMsgId = updated[i].id;
                     break;
                   }
                 }
                 return updated;
               });
+
+              const isVoiceTurn =
+                data.input_mode === 'voice' ||
+                (data.input_mode !== 'text' && lastTurnModalityRef.current === 'voice');
+              if (isVoiceRepliesEnabledRef.current && isVoiceTurn) {
+                if (targetMsgId) {
+                  setSpeakingMsgId(targetMsgId);
+                }
+                queueAudioForPlayback(data.data, targetMsgId);
+              }
             }
           } else if (data.type === 'error') {
             clearThinkingTimeout();
@@ -1831,7 +1926,7 @@ function DiagramCanvas() {
                           <>
                             <Bot size={13} className="msg-author-icon" />
                             <span>NodeVox</span>
-                            {agentState === 'speaking' && idx === messages.length - 1 && (
+                            {agentState === 'speaking' && (speakingMsgId === msg.id || (!speakingMsgId && idx === messages.length - 1)) && (
                               <span
                                 className="speaking-tag"
                                 style={{
@@ -1853,8 +1948,9 @@ function DiagramCanvas() {
                             )}
                             <button
                               onClick={() => handleReplayMessage(msg)}
-                              className="msg-speaker-icon-btn"
+                              className={`msg-speaker-icon-btn ${speakingMsgId === msg.id ? 'active-speaking' : ''}`}
                               title="Speak or replay response aloud"
+                              disabled={synthesizingMsgId === msg.id}
                             >
                               <Volume2 size={12} />
                             </button>
@@ -1872,11 +1968,20 @@ function DiagramCanvas() {
                       <div className="msg-audio-bar">
                         <button
                           onClick={() => handleReplayMessage(msg)}
-                          className="msg-replay-btn"
+                          className={`msg-replay-btn ${speakingMsgId === msg.id ? 'active-speaking' : ''}`}
                           title="Speak or replay response aloud"
+                          disabled={synthesizingMsgId === msg.id}
                         >
                           <Volume2 size={13} />
-                          <span>{msg.audioBase64 ? 'Replay Audio' : 'Speak Aloud'}</span>
+                          <span>
+                            {synthesizingMsgId === msg.id
+                              ? 'Synthesizing...'
+                              : speakingMsgId === msg.id
+                              ? 'Speaking...'
+                              : msg.audioBase64
+                              ? 'Replay Audio'
+                              : 'Speak Aloud'}
+                          </span>
                         </button>
                       </div>
                     )}

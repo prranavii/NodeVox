@@ -218,8 +218,22 @@ async def prompt_endpoint(req: PromptRequest):
         )
         diagram.load_from_dict(shared_diagram.to_dict())
     except Exception as err:
-        logger.error("HTTP prompt processing error: %s", err)
-        agent_reply = "I had trouble processing that request with the local language model."
+        import traceback
+        logger.error("HTTP prompt processing error: %s\n%s", err, traceback.format_exc())
+        err_str = str(err).strip()
+        if "connect" in err_str.lower() or "10013" in err_str:
+            hint = f"Cannot reach Ollama at {OLLAMA_HOST}. Please verify 'ollama serve' is running."
+        elif "timeout" in err_str.lower():
+            hint = f"Ollama timed out while waiting for model '{OLLAMA_MODEL}'."
+        elif "404" in err_str or "not found" in err_str.lower():
+            hint = f"Model '{OLLAMA_MODEL}' was not found in Ollama. Run: ollama pull {OLLAMA_MODEL}"
+        elif "memory" in err_str.lower() or "cuda" in err_str.lower() or "vram" in err_str.lower():
+            hint = f"Ollama GPU/VRAM memory exhausted for '{OLLAMA_MODEL}'."
+        elif err_str:
+            hint = err_str[:120]
+        else:
+            hint = f"Language model '{OLLAMA_MODEL}' returned an invalid response."
+        agent_reply = f"I had trouble processing that request with the local language model: {hint}"
 
     await broadcast_diagram_to_all(diagram.to_dict(), canvas_id=cid)
 
@@ -233,8 +247,11 @@ async def prompt_endpoint(req: PromptRequest):
                 wav_bytes = shared_tts.synthesize_wav(agent_reply)
             if wav_bytes:
                 b64_audio = base64.b64encode(wav_bytes).decode("ascii")
+            else:
+                logger.warning("Kokoro TTS returned no audio bytes for HTTP voice prompt: '%s'", agent_reply[:60])
         except Exception as err:
-            logger.warning("TTS generation skipped for HTTP voice prompt: %s", err)
+            import traceback
+            logger.error("Kokoro TTS generation error for HTTP voice prompt: %s\n%s", err, traceback.format_exc())
 
     return {
         "status": "ok",
@@ -387,8 +404,22 @@ async def websocket_voice_endpoint(websocket: WebSocket):
                 )
                 c_diag.load_from_dict(shared_diagram.to_dict())
             except Exception as err:
-                logger.error("Error during agent chat: %s", err)
-                agent_reply = "I had trouble processing that request with the local language model."
+                import traceback
+                logger.error("Error during agent chat: %s\n%s", err, traceback.format_exc())
+                err_str = str(err).strip()
+                if "connect" in err_str.lower() or "10013" in err_str:
+                    hint = f"Cannot reach Ollama at {OLLAMA_HOST}. Please verify 'ollama serve' is running."
+                elif "timeout" in err_str.lower():
+                    hint = f"Ollama timed out while waiting for model '{OLLAMA_MODEL}'."
+                elif "404" in err_str or "not found" in err_str.lower():
+                    hint = f"Model '{OLLAMA_MODEL}' was not found in Ollama. Run: ollama pull {OLLAMA_MODEL}"
+                elif "memory" in err_str.lower() or "cuda" in err_str.lower() or "vram" in err_str.lower():
+                    hint = f"Ollama GPU/VRAM memory exhausted for '{OLLAMA_MODEL}'."
+                elif err_str:
+                    hint = err_str[:120]
+                else:
+                    hint = f"Language model '{OLLAMA_MODEL}' returned an invalid response."
+                agent_reply = f"I had trouble processing that request with the local language model: {hint}"
 
             # Ensure final diagram state is synced
             c_diag.load_from_dict(shared_diagram.to_dict())
@@ -408,11 +439,13 @@ async def websocket_voice_endpoint(websocket: WebSocket):
             # For typed text input, return text immediately without auto-playing speech.
             if input_mode == "voice":
                 try:
+                    clean_for_speech = agent_reply.replace("`", "").replace("*", "").replace("#", "").strip()
+                    logger.info("Synthesizing voice reply for: '%s'", clean_for_speech[:75])
                     try:
                         asyncio.get_running_loop()
-                        wav_bytes = await asyncio.to_thread(shared_tts.synthesize_wav, agent_reply)
+                        wav_bytes = await asyncio.to_thread(shared_tts.synthesize_wav, clean_for_speech)
                     except RuntimeError:
-                        wav_bytes = shared_tts.synthesize_wav(agent_reply)
+                        wav_bytes = shared_tts.synthesize_wav(clean_for_speech)
                     if wav_bytes:
                         b64_audio = base64.b64encode(wav_bytes).decode("ascii")
                         logger.info("Delivering voice turn TTS audio (%d bytes WAV) over WebSocket", len(wav_bytes))
@@ -434,10 +467,10 @@ async def websocket_voice_endpoint(websocket: WebSocket):
                         )
                         has_spoken_audio = True
                     else:
-                        logger.info("TTS returned empty audio bytes for reply: '%s'", agent_reply[:60])
+                        logger.warning("Kokoro TTS yielded no audio bytes for reply: '%s'. Frontend will fallback to speech synthesis if speaker enabled.", clean_for_speech[:60])
                 except Exception as err:
                     import traceback
-                    logger.warning("TTS generation skipped: %s\n%s", err, traceback.format_exc())
+                    logger.error("Kokoro TTS generation error for voice turn: %s\n%s", err, traceback.format_exc())
             else:
                 logger.info("Text turn completed for prompt: '%s' (skipping auto-play TTS)", clean_text[:40])
 
