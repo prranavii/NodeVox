@@ -469,10 +469,7 @@ start http://127.0.0.1:5173
 
           {/* Subtitle */}
           <p className="hero-subtext">
-            Speak into your microphone or type architectural updates. NodeVox transcribes offline with{' '}
-            <strong>faster-whisper</strong>, plans graph mutations using local <strong>Ollama tool calling</strong> (
-            <code className="code-pill">qwen2.5:1.5b</code> / <code className="code-pill">llama3.2:3b</code>), renders
-            self-organizing <strong>React Flow + Dagre</strong> diagrams, and speaks confirmations via <strong>Kokoro TTS</strong>.
+            Speak or type your architecture ideas and watch live diagrams build themselves—100% offline on your machine.
           </p>
 
           {/* Hero Interactive Input / CTA Bar (image_da92e6.jpg inspiration) */}

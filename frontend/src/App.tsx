@@ -1701,14 +1701,28 @@ function DiagramCanvas() {
             <Controls position="bottom-left" />
             <MiniMap
               position="bottom-left"
-              nodeColor="#141619"
-              maskColor="rgba(250, 249, 246, 0.75)"
+              nodeColor={(n) => {
+                const cat = ((n.data?.category as string) || 'service').toLowerCase();
+                if (cat === 'database') return '#10B981';
+                if (cat === 'cache') return '#F59E0B';
+                if (cat === 'queue') return '#F97316';
+                if (cat === 'api' || cat === 'gateway') return '#8B5CF6';
+                if (cat === 'client') return '#0EA5E9';
+                if (cat === 'auth') return '#EC4899';
+                return '#3B82F6';
+              }}
+              nodeStrokeColor="#FFFFFF"
+              nodeStrokeWidth={1.5}
+              nodeBorderRadius={3}
+              maskColor="rgba(15, 23, 42, 0.08)"
+              maskStrokeColor="#94A3B8"
+              maskStrokeWidth={1.5}
               style={{
                 background: '#FFFFFF',
                 border: '1px solid #E5E7EB',
-                borderRadius: 8,
-                marginBottom: 44,
-                boxShadow: '0 4px 12px rgba(17, 19, 21, 0.05)',
+                borderRadius: 10,
+                marginBottom: 144,
+                boxShadow: '0 4px 16px rgba(17, 19, 21, 0.06)',
               }}
             />
           </ReactFlow>
