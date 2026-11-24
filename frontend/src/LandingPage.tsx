@@ -143,52 +143,128 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onLaunchStudio }) => {
       scriptContent = `# NodeVox One-Click Local Launcher (PowerShell)
 # 100% Free, Local-First Voice System Architecture Partner
 
+$ErrorActionPreference = "Stop"
+
 Write-Host "==========================================" -ForegroundColor Cyan
 Write-Host "         NodeVox Local Launcher           " -ForegroundColor Cyan
+Write-Host " 100% Offline, Voice Architecture Studio  " -ForegroundColor Cyan
 Write-Host "==========================================" -ForegroundColor Cyan
 
-# 1. Verify Python
+# 1. Resolve working directory & locate NodeVox codebase
+$scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+if (-not $scriptDir) { $scriptDir = (Get-Location).Path }
+Set-Location $scriptDir
+
+if ((-not (Test-Path "backend\\main.py")) -or (-not (Test-Path "frontend\\package.json"))) {
+    if (Test-Path "NodeVox\\backend\\main.py") {
+        Write-Host "[+] Found NodeVox subdirectory. Navigating..." -ForegroundColor Green
+        Set-Location "NodeVox"
+    } else {
+        Write-Host "[*] NodeVox source files not found in current directory." -ForegroundColor Yellow
+        Write-Host "[*] Automatically cloning NodeVox repository from GitHub..." -ForegroundColor Cyan
+        
+        $gitCmd = Get-Command git -ErrorAction SilentlyContinue
+        if (-not $gitCmd) {
+            Write-Host "[!] Git was not found in PATH." -ForegroundColor Red
+            Write-Host "    Please install Git from https://git-scm.com/download/win or download the NodeVox repository ZIP manually." -ForegroundColor Yellow
+            Pause
+            Exit 1
+        }
+        
+        & git clone https://github.com/prranavii/NodeVox.git
+        if (-not (Test-Path "NodeVox\\backend\\main.py")) {
+            Write-Host "[!] Failed to clone repository into '$scriptDir\\NodeVox'." -ForegroundColor Red
+            Pause
+            Exit 1
+        }
+        Set-Location "NodeVox"
+    }
+}
+
+$repoRoot = (Get-Location).Path
+Write-Host "[+] Working in repository root: $repoRoot" -ForegroundColor Green
+
+# 2. Verify Python
 $pyCmd = Get-Command python -ErrorAction SilentlyContinue
 if (-not $pyCmd) {
-    Write-Host "[!] Python 3.11/3.12 was not found on PATH." -ForegroundColor Red
-    Write-Host "Please install Python from https://www.python.org/downloads/ and check 'Add to PATH'." -ForegroundColor Yellow
+    $pyCmd = Get-Command py -ErrorAction SilentlyContinue
+}
+if (-not $pyCmd) {
+    Write-Host "[!] Python 3.10+ was not found on PATH." -ForegroundColor Red
+    Write-Host "    Please install Python from https://www.python.org/downloads/ and check 'Add python.exe to PATH'." -ForegroundColor Yellow
     Pause
     Exit 1
 }
-Write-Host "[+] Python detected: $(& python --version)" -ForegroundColor Green
+$pyExe = $pyCmd.Source
+$pyVersion = & $pyExe --version 2>&1
+Write-Host "[+] Python detected: $pyVersion" -ForegroundColor Green
 
-# 2. Check Ollama & Recommended SLM
+# 3. Check Ollama & Recommended Tool-Calling SLM
 $ollamaCmd = Get-Command ollama -ErrorAction SilentlyContinue
 if (-not $ollamaCmd) {
     Write-Host "[!] Ollama is not installed or not in PATH." -ForegroundColor Yellow
-    Write-Host "Please download Ollama from https://ollama.com/download" -ForegroundColor Yellow
+    Write-Host "    Download Ollama from https://ollama.com/download to run offline SLMs (qwen2.5:1.5b)." -ForegroundColor Yellow
+    Write-Host "    NodeVox will still launch, but offline architecture synthesis requires Ollama." -ForegroundColor Yellow
 } else {
     Write-Host "[+] Ollama detected. Ensuring qwen2.5:1.5b tool-calling SLM is ready..." -ForegroundColor Green
     & ollama pull qwen2.5:1.5b
 }
 
-# 3. Install backend dependencies
-Write-Host "[+] Installing/verifying backend Python dependencies..." -ForegroundColor Cyan
-& python -m pip install -r backend/requirements.txt
+# 4. Create / Activate Virtual Environment (.venv) & Install Backend Dependencies
+$venvDir = Join-Path $repoRoot ".venv"
+$venvPython = Join-Path $venvDir "Scripts\\python.exe"
 
-# 4. Install frontend dependencies if needed
-if (Test-Path "frontend\\package.json") {
-    Write-Host "[+] Verifying frontend npm packages..." -ForegroundColor Cyan
-    Push-Location frontend
-    npm install
-    Pop-Location
+if (-not (Test-Path $venvPython)) {
+    Write-Host "[+] Creating Python virtual environment (.venv)..." -ForegroundColor Cyan
+    & $pyExe -m venv .venv
 }
 
-# 5. Start servers
+if (Test-Path $venvPython) {
+    $activePython = $venvPython
+    Write-Host "[+] Using virtual environment: $venvDir" -ForegroundColor Green
+} else {
+    $activePython = $pyExe
+}
+
+Write-Host "[+] Installing/verifying backend Python dependencies..." -ForegroundColor Cyan
+& $activePython -m pip install --upgrade pip --quiet
+& $activePython -m pip install -r backend/requirements.txt
+
+# 5. Verify Node.js & Frontend Dependencies
+$nodeCmd = Get-Command node -ErrorAction SilentlyContinue
+$npmCmd = Get-Command npm -ErrorAction SilentlyContinue
+if (-not $nodeCmd -or -not $npmCmd) {
+    Write-Host "[!] Node.js and npm are required for the Vite frontend." -ForegroundColor Red
+    Write-Host "    Please install Node.js LTS from https://nodejs.org/" -ForegroundColor Yellow
+    Pause
+    Exit 1
+}
+
+if (Test-Path "frontend\\package.json") {
+    if (-not (Test-Path "frontend\\node_modules")) {
+        Write-Host "[+] Installing frontend npm packages (node_modules missing)..." -ForegroundColor Cyan
+        Push-Location frontend
+        & npm install
+        Pop-Location
+    } else {
+        Write-Host "[+] Frontend dependencies already installed." -ForegroundColor Green
+    }
+}
+
+# 6. Launch Backend and Frontend Servers
 Write-Host "==========================================" -ForegroundColor Green
 Write-Host " Starting NodeVox Local Studio...         " -ForegroundColor Green
-Write-Host " Backend:  http://127.0.0.1:8000          " -ForegroundColor Green
-Write-Host " Frontend: http://127.0.0.1:5173          " -ForegroundColor Green
+Write-Host " Backend API:   http://127.0.0.1:8000     " -ForegroundColor Green
+Write-Host " Studio Canvas: http://127.0.0.1:5173     " -ForegroundColor Green
 Write-Host "==========================================" -ForegroundColor Green
 
-Start-Process powershell -ArgumentList "-NoExit", "-Command", "python -m uvicorn backend.main:app --port 8000 --reload"
+$backendCmd = "Set-Location '$repoRoot'; & '$activePython' -m uvicorn backend.main:app --port 8000 --reload"
+Start-Process powershell -ArgumentList "-NoExit", "-Command", $backendCmd
+
 Start-Sleep -Seconds 2
-Start-Process powershell -ArgumentList "-NoExit", "-Command", "cd frontend; npm run dev"
+
+$frontendCmd = "Set-Location '$repoRoot\\frontend'; npm run dev"
+Start-Process powershell -ArgumentList "-NoExit", "-Command", $frontendCmd
 
 Start-Sleep -Seconds 3
 Start-Process "http://127.0.0.1:5173"
@@ -196,32 +272,119 @@ Start-Process "http://127.0.0.1:5173"
     } else {
       filename = 'start-nodevox.bat';
       scriptContent = `@echo off
+setlocal enabledelayedexpansion
+
 echo ==========================================
 echo          NodeVox Local Launcher
+echo  100%% Offline, Voice Architecture Studio
 echo ==========================================
 
-python --version >nul 2>&1
+rem 1. Set working directory to script location
+cd /d "%~dp0"
+
+rem Check if repository exists in current folder, else clone from GitHub
+if not exist "backend\\main.py" (
+    if exist "NodeVox\\backend\\main.py" (
+        echo [+] Found NodeVox folder. Navigating...
+        cd /d "NodeVox"
+    ) else (
+        echo [*] NodeVox source files not found in current folder.
+        echo [*] Automatically cloning NodeVox repository from GitHub...
+        where git >nul 2>&1
+        if %ERRORLEVEL% NEQ 0 (
+            echo [!] Git was not found in PATH.
+            echo     Please install Git from https://git-scm.com/download/win or download the NodeVox ZIP manually.
+            pause
+            exit /b 1
+        )
+        git clone https://github.com/prranavii/NodeVox.git
+        if not exist "NodeVox\\backend\\main.py" (
+            echo [!] Failed to clone NodeVox repository.
+            pause
+            exit /b 1
+        )
+        cd /d "NodeVox"
+    )
+)
+
+set "REPO_ROOT=%CD%"
+echo [+] Working in repository root: %REPO_ROOT%
+
+rem 2. Verify Python
+where python >nul 2>&1
+if %ERRORLEVEL% EQU 0 (
+    set "PY_CMD=python"
+) else (
+    where py >nul 2>&1
+    if !ERRORLEVEL! EQU 0 (
+        set "PY_CMD=py"
+    ) else (
+        echo [!] Python 3.10+ was not found on PATH.
+        echo     Please install Python from https://www.python.org/downloads/ and check 'Add python.exe to PATH'.
+        pause
+        exit /b 1
+    )
+)
+echo [+] Python detected:
+%PY_CMD% --version
+
+rem 3. Check Ollama & Recommended Tool-Calling SLM
+where ollama >nul 2>&1
 if %ERRORLEVEL% NEQ 0 (
-    echo [!] Python was not found in PATH.
-    echo Please install Python 3.11 or 3.12 from https://www.python.org/
+    echo [!] Ollama is not installed or not in PATH.
+    echo     Download Ollama from https://ollama.com/download to enable 100%% offline tool-calling SLMs.
+    echo     NodeVox will still start, but offline architecture synthesis requires Ollama.
+) else (
+    echo [+] Ollama detected. Ensuring qwen2.5:1.5b tool-calling SLM is ready...
+    ollama pull qwen2.5:1.5b
+)
+
+rem 4. Create / Activate Virtual Environment (.venv) & Install Backend Dependencies
+if not exist ".venv\\Scripts\\python.exe" (
+    echo [+] Creating Python virtual environment (.venv)...
+    %PY_CMD% -m venv .venv
+)
+
+if exist ".venv\\Scripts\\python.exe" (
+    set "ACTIVE_PYTHON=%REPO_ROOT%\\.venv\\Scripts\\python.exe"
+    echo [+] Using virtual environment: %REPO_ROOT%\\.venv
+) else (
+    set "ACTIVE_PYTHON=%PY_CMD%"
+)
+
+echo [+] Installing/verifying backend Python dependencies...
+"%ACTIVE_PYTHON%" -m pip install -r backend/requirements.txt
+
+rem 5. Verify Node.js & Frontend Dependencies
+where node >nul 2>&1
+if %ERRORLEVEL% NEQ 0 (
+    echo [!] Node.js was not found in PATH.
+    echo     Please install Node.js LTS from https://nodejs.org/ to run the frontend.
     pause
     exit /b 1
 )
 
-echo [+] Python found.
-echo [+] Pulling recommended SLM (qwen2.5:1.5b)...
-ollama pull qwen2.5:1.5b
+if not exist "frontend\\node_modules" (
+    echo [+] Installing frontend npm packages (node_modules missing)...
+    cd /d "%REPO_ROOT%\\frontend"
+    call npm install
+    cd /d "%REPO_ROOT%"
+) else (
+    echo [+] Frontend dependencies already installed.
+)
 
-echo [+] Installing backend dependencies...
-python -m pip install -r backend/requirements.txt
+rem 6. Start Servers
+echo ==========================================
+echo  Starting NodeVox Local Studio...
+echo  Backend API:   http://127.0.0.1:8000
+echo  Studio Canvas: http://127.0.0.1:5173
+echo ==========================================
 
-echo [+] Starting Backend Server on port 8000...
-start cmd /k "python -m uvicorn backend.main:app --port 8000 --reload"
+start "NodeVox Backend" cmd /k "cd /d "%REPO_ROOT%" && "%ACTIVE_PYTHON%" -m uvicorn backend.main:app --port 8000 --reload"
 
 timeout /t 2 /nobreak >nul
 
-echo [+] Starting Frontend Canvas on port 5173...
-start cmd /k "cd frontend && npm install && npm run dev"
+start "NodeVox Frontend" cmd /k "cd /d "%REPO_ROOT%\\frontend" && npm run dev"
 
 timeout /t 3 /nobreak >nul
 start http://127.0.0.1:5173
