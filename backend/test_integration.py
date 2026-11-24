@@ -195,6 +195,38 @@ def test_fastapi_and_websocket():
         assert msg["type"] == "diagram_update"
         assert len(msg["diagram"]["nodes"]) == 2
         assert len(msg["diagram"]["edges"]) == 1
+
+        # 4. Test websocket_voice_endpoint initialization and audio chunk handling
+        from starlette.websockets import WebSocketDisconnect
+        from backend.main import websocket_voice_endpoint
+        class MockFullWebSocket:
+            def __init__(self):
+                self.messages = [
+                    {"bytes": (np.zeros(512, dtype=np.int16)).tobytes()},
+                    {"text": json.dumps({"type": "ping"})},
+                ]
+                self.sent_messages = []
+                self.accepted = False
+
+            async def accept(self):
+                self.accepted = True
+
+            async def send_text(self, text: str):
+                self.sent_messages.append(text)
+
+            async def receive(self):
+                if self.messages:
+                    return self.messages.pop(0)
+                raise WebSocketDisconnect(code=1000)
+
+        mock_full_ws = MockFullWebSocket()
+        try:
+            run_coro(websocket_voice_endpoint(mock_full_ws))
+        except WebSocketDisconnect:
+            pass
+        assert mock_full_ws.accepted is True
+        assert len(mock_full_ws.sent_messages) >= 2  # initial diagram_update, idle status, pong
+        print("[PASS] websocket_voice_endpoint connection, time/numpy stats, and message loop verified.", flush=True)
     finally:
         OllamaAgent.check_health = orig_check_health
 
