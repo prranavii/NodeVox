@@ -10,7 +10,9 @@ Integrates:
 from __future__ import annotations
 
 import io
+import json
 import os
+import re
 import time
 import wave
 import logging
@@ -348,6 +350,94 @@ class OllamaAgent:
             "available_models": [],
         }
 
+    def _execute_tool(self, name: str, args: dict, diagram: DiagramState) -> Tuple[str, str]:
+        """
+        Executes a single tool on diagram and returns (tool_result_str, natural_action_summary).
+        """
+        if not isinstance(args, dict):
+            return "Invalid arguments", ""
+
+        if name == "add_or_update_node":
+            node_id = str(args.get("node_id") or "").strip()
+            label = str(args.get("label") or node_id).strip()
+            category = str(args.get("category") or "service").strip()
+            if not node_id:
+                node_id = label.lower().replace(" ", "_")
+            result = diagram.add_or_update_node(node_id=node_id, label=label, category=category)
+            summary = f"Added {label}"
+            return result, summary
+
+        elif name == "connect_nodes":
+            src = str(args.get("source_id") or "").strip()
+            dst = str(args.get("target_id") or "").strip()
+            edge_lbl = str(args.get("label") or "").strip()
+            result = diagram.connect_nodes(source_id=src, target_id=dst, label=edge_lbl)
+            src_lbl = diagram.nodes[src].label if src in diagram.nodes else src
+            dst_lbl = diagram.nodes[dst].label if dst in diagram.nodes else dst
+            summary = f"Connected {src_lbl} to {dst_lbl}"
+            return result, summary
+
+        elif name == "remove_node":
+            node_id = str(args.get("node_id") or "").strip()
+            result = diagram.remove_node(node_id=node_id)
+            summary = f"Removed {node_id}"
+            return result, summary
+
+        elif name == "reset_diagram":
+            result = diagram.reset_diagram()
+            summary = "Reset diagram"
+            return result, summary
+
+        return "Unknown tool", ""
+
+    def _extract_tools_from_text(self, text: str) -> List[Tuple[str, dict]]:
+        """Parses any raw JSON tool calls embedded directly in text content."""
+        found: List[Tuple[str, dict]] = []
+        if not text:
+            return found
+
+        pattern = r'\{[^{}]*"(?:name|function)"\s*:\s*"(?:add_or_update_node|connect_nodes|remove_node|reset_diagram)"[^{}]*\}'
+        for match in re.finditer(pattern, text):
+            try:
+                item = json.loads(match.group(0))
+                name = item.get("name") or item.get("function")
+                args = item.get("parameters") or item.get("arguments") or item.get("args") or {k: v for k, v in item.items() if k not in ("name", "function")}
+                if name and isinstance(args, dict):
+                    found.append((name, args))
+            except Exception:
+                pass
+        return found
+
+    def _synthesize_natural_reply(self, raw_reply: str, actions: List[str]) -> str:
+        """
+        Strips raw JSON blocks / tool calls from reply and returns a clean conversational sentence.
+        If only JSON was returned, constructs a natural confirmation from actions.
+        """
+        cleaned = re.sub(r'```(?:json)?[\s\S]*?```', '', raw_reply or "").strip()
+        cleaned = re.sub(r'\{[^{}]*"(?:name|function|parameters|arguments)"[^{}]*\}', '', cleaned).strip()
+        cleaned = re.sub(r'\{[\s\S]*?\}', '', cleaned).strip()
+        cleaned = re.sub(r'[\[\]]', '', cleaned).strip()
+        cleaned = re.sub(r'\s+', ' ', cleaned).strip(' \t\n\r"\'')
+
+        has_tool_syntax = any(k in cleaned.lower() for k in ('"node_id"', '"category"', '"source_id"', 'add_or_update_node', 'connect_nodes'))
+        if len(cleaned) >= 5 and not has_tool_syntax:
+            if not cleaned.endswith(('.', '!', '?')):
+                cleaned += '.'
+            return cleaned
+
+        if actions:
+            unique_actions = []
+            for a in actions:
+                if a not in unique_actions:
+                    unique_actions.append(a)
+            if len(unique_actions) == 1:
+                return f"{unique_actions[0]}."
+            if len(unique_actions) == 2:
+                return f"{unique_actions[0]} and {unique_actions[1].lower()}."
+            return f"{', '.join(unique_actions[:-1])}, and {unique_actions[-1].lower()}."
+
+        return "Updated the architecture diagram."
+
     async def chat(
         self,
         user_text: str,
@@ -396,49 +486,46 @@ class OllamaAgent:
             return "I couldn't reach the local Ollama instance. Please make sure Ollama is running."
 
         message = data.get("message", {})
-        tool_calls = message.get("tool_calls", [])
+        tool_calls = message.get("tool_calls") or []
+        content = (message.get("content") or "").strip()
 
-        # Execute tool calls if SLM invoked any
+        executed_actions: List[str] = []
         diagram_changed = False
+
+        # 1. Execute formal tool_calls if returned by Ollama API
         if tool_calls:
             self.conversation_history.append(message)
-
             for call in tool_calls:
                 func = call.get("function", {})
                 name = func.get("name")
                 args = func.get("arguments", {})
-
-                result_text = "Unknown tool"
-                if name == "add_or_update_node":
-                    result_text = diagram.add_or_update_node(
-                        node_id=args.get("node_id", ""),
-                        label=args.get("label", ""),
-                        category=args.get("category", "service")
-                    )
+                if isinstance(args, str):
+                    try:
+                        args = json.loads(args)
+                    except Exception:
+                        args = {}
+                result_text, action_summary = self._execute_tool(name, args, diagram)
+                if action_summary:
+                    executed_actions.append(action_summary)
                     diagram_changed = True
-                elif name == "connect_nodes":
-                    result_text = diagram.connect_nodes(
-                        source_id=args.get("source_id", ""),
-                        target_id=args.get("target_id", ""),
-                        label=args.get("label", "")
-                    )
-                    diagram_changed = True
-                elif name == "remove_node":
-                    result_text = diagram.remove_node(node_id=args.get("node_id", ""))
-                    diagram_changed = True
-                elif name == "reset_diagram":
-                    result_text = diagram.reset_diagram()
-                    diagram_changed = True
-
                 self.conversation_history.append({
                     "role": "tool",
                     "content": result_text
                 })
 
-            if diagram_changed and on_diagram_change:
-                on_diagram_change()
+        # 2. Check for any tool calls embedded directly as JSON in content
+        content_tools = self._extract_tools_from_text(content)
+        for name, args in content_tools:
+            result_text, action_summary = self._execute_tool(name, args, diagram)
+            if action_summary:
+                executed_actions.append(action_summary)
+                diagram_changed = True
 
-            # Second turn to obtain the natural spoken response following tool execution
+        if diagram_changed and on_diagram_change:
+            on_diagram_change()
+
+        # 3. Follow-up turn if formal tool_calls were executed
+        if tool_calls:
             follow_up_payload = {
                 "model": self.model,
                 "messages": self.conversation_history,
@@ -450,15 +537,17 @@ class OllamaAgent:
                     res2 = await client.post(f"{self.host}/api/chat", json=follow_up_payload)
                     res2.raise_for_status()
                     data2 = res2.json()
-                    final_reply = data2.get("message", {}).get("content", "").strip()
+                    raw_reply = data2.get("message", {}).get("content", "").strip()
             except Exception as e:
                 logger.error("Ollama follow-up call failed: %s", e)
-                final_reply = "Updated the diagram."
+                raw_reply = ""
         else:
-            final_reply = message.get("content", "").strip()
+            raw_reply = content
 
-        # Clean any remaining markdown formatting from spoken reply
-        clean_reply = final_reply.replace("*", "").replace("#", "").replace("`", "").strip()
+        # 4. Synthesize natural human reply (guaranteed NO raw tool JSON)
+        clean_reply = self._synthesize_natural_reply(raw_reply, executed_actions)
+        clean_reply = clean_reply.replace("*", "").replace("#", "").replace("`", "").strip()
+
         self.conversation_history.append({"role": "assistant", "content": clean_reply})
 
         # Cap conversation context to last 20 messages to prevent unbounded token growth

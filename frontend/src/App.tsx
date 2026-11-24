@@ -146,6 +146,32 @@ export interface ChatMessage {
   audioBase64?: string;
 }
 
+export const cleanAssistantReply = (text: string): string => {
+  if (!text) return 'Updated the diagram.';
+  // Strip raw JSON tool-call blocks if present
+  if (
+    text.includes('"add_or_update_node"') ||
+    text.includes('"connect_nodes"') ||
+    text.includes('"remove_node"') ||
+    text.includes('"reset_diagram"')
+  ) {
+    const labelMatch = text.match(/"label"\s*:\s*"([^"]+)"/);
+    const sourceMatch = text.match(/"source_id"\s*:\s*"([^"]+)"/);
+    const targetMatch = text.match(/"target_id"\s*:\s*"([^"]+)"/);
+    if (labelMatch) {
+      if (sourceMatch && targetMatch) {
+        return `Added ${labelMatch[1]} and connected ${sourceMatch[1]} to ${targetMatch[1]}.`;
+      }
+      return `Added ${labelMatch[1]}.`;
+    }
+    if (sourceMatch && targetMatch) {
+      return `Connected ${sourceMatch[1]} to ${targetMatch[1]}.`;
+    }
+    return 'Updated the architecture diagram.';
+  }
+  return text.replace(/```(?:json)?/g, '').replace(/```/g, '').trim();
+};
+
 const INITIAL_MESSAGES: ChatMessage[] = [
   {
     id: 'welcome-message',
@@ -488,14 +514,15 @@ function DiagramCanvas() {
           } else if (data.type === 'agent_reply') {
             clearThinkingTimeout();
             if (data.text) {
-              setAgentReply(data.text);
+              const friendlyReply = cleanAssistantReply(data.text);
+              setAgentReply(friendlyReply);
               setIsSubmitting(false);
               setMessages((prev) => [
                 ...prev,
                 {
                   id: `assistant-${Date.now()}`,
                   role: 'assistant',
-                  text: data.text,
+                  text: friendlyReply,
                   timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
                 },
               ]);
@@ -595,10 +622,8 @@ function DiagramCanvas() {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
           channelCount: 1,
-          sampleRate: { ideal: 16000 },
           echoCancellation: true,
           noiseSuppression: true,
-          autoGainControl: true,
         },
       });
 
@@ -637,7 +662,7 @@ function DiagramCanvas() {
           sumSquares += inputData[i] * inputData[i];
         }
         const rms = Math.sqrt(sumSquares / inputData.length);
-        setMicLevel(Math.min(100, Math.round(rms * 450)));
+        setMicLevel(Math.min(100, Math.round(rms * 500)));
 
         // 2. If TTS is actively playing and user speaks loudly, interrupt TTS immediately
         if (rms > 0.03 && isPlayingAudio.current) {
@@ -678,11 +703,17 @@ function DiagramCanvas() {
         wsRef.current.send(pcm16.buffer);
       };
 
+      // Route processor through zero-gain node so Web Audio keeps ticking without feeding speaker echo back
+      const muteNode = audioCtx.createGain();
+      muteNode.gain.setValueAtTime(0, audioCtx.currentTime);
       source.connect(processor);
-      processor.connect(audioCtx.destination);
+      processor.connect(muteNode);
+      muteNode.connect(audioCtx.destination);
+
       setIsMicActive(true);
       setAgentState('listening');
       setPartialTranscript('');
+      setMicError(null);
       setMicError(null);
 
       if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
@@ -827,13 +858,14 @@ function DiagramCanvas() {
         updateDiagramFromData(result.diagram);
       }
       if (result.reply) {
-        setAgentReply(result.reply);
+        const friendlyReply = cleanAssistantReply(result.reply);
+        setAgentReply(friendlyReply);
         setMessages((prev) => [
           ...prev,
           {
             id: `assistant-${Date.now()}`,
             role: 'assistant',
-            text: result.reply,
+            text: friendlyReply,
             audioBase64: result.audio,
             timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
           },
@@ -1067,8 +1099,16 @@ function DiagramCanvas() {
                 </div>
                 <div className="chat-title-text">
                   <h3>Voice Agent Chat</h3>
-                  <span className="chat-subtitle">
-                    {displayState.label} • {messages.length} messages
+                  <span className="chat-subtitle" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                    <span>{displayState.label}</span>
+                    {isMicActive && (
+                      <span className="mic-meter-wrapper" title={`Mic RMS Level: ${micLevel}%`}>
+                        <span className="mic-meter-bar" style={{ height: `${Math.max(15, Math.min(100, micLevel * 0.7))}%` }} />
+                        <span className="mic-meter-bar" style={{ height: `${Math.max(25, Math.min(100, micLevel * 1.3))}%` }} />
+                        <span className="mic-meter-bar" style={{ height: `${Math.max(15, Math.min(100, micLevel * 0.9))}%` }} />
+                      </span>
+                    )}
+                    <span>• {messages.length} messages</span>
                   </span>
                 </div>
               </div>
@@ -1222,6 +1262,13 @@ function DiagramCanvas() {
                     >
                       {isMicActive ? <Mic size={15} /> : <MicOff size={15} />}
                       <span>{isMicActive ? 'Stop Mic' : 'Start Mic'}</span>
+                      {isMicActive && (
+                        <span className="mic-meter-wrapper" style={{ height: 12, marginLeft: 4 }} title={`Mic Level: ${micLevel}%`}>
+                          <span className="mic-meter-bar" style={{ height: `${Math.max(20, Math.min(100, micLevel * 0.7))}%`, backgroundColor: '#38bdf8' }} />
+                          <span className="mic-meter-bar" style={{ height: `${Math.max(30, Math.min(100, micLevel * 1.3))}%`, backgroundColor: '#38bdf8' }} />
+                          <span className="mic-meter-bar" style={{ height: `${Math.max(20, Math.min(100, micLevel * 0.9))}%`, backgroundColor: '#38bdf8' }} />
+                        </span>
+                      )}
                     </button>
 
                     <button

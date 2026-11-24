@@ -398,7 +398,14 @@ async def websocket_voice_endpoint(websocket: WebSocket):
                         )
                         await process_utterance(clean_transcribed)
                     else:
+                        logger.info("faster-whisper returned empty transcript.")
                         target_state = "listening" if is_mic_active else "idle"
+                        await websocket.send_text(
+                            json.dumps({
+                                "type": "agent_reply",
+                                "text": "I detected sound but couldn't distinguish clear speech. Please try speaking closer to the microphone.",
+                            })
+                        )
                         await websocket.send_text(
                             json.dumps({
                                 "type": "status",
@@ -450,27 +457,68 @@ async def websocket_voice_endpoint(websocket: WebSocket):
                         })
                     )
                 elif msg_type in ("stop_mic", "flush_audio", "end_of_speech"):
-                    logger.info("Client requested stop_mic (%s).", msg_type)
+                    logger.info("Client requested stop_mic (%s). Flushing buffer...", msg_type)
                     is_mic_active = False
-                    vad.reset()
-                    await websocket.send_text(
-                        json.dumps({
-                            "type": "status",
-                            "state": "idle",
-                            "status": "ready",
-                        })
-                    )
+                    flushed_audio = vad.flush()
+                    if flushed_audio is not None and len(flushed_audio) >= int(0.30 * 16000):
+                        logger.info(
+                            "Flushing %d audio samples (%.2fs) on %s for faster-whisper",
+                            len(flushed_audio), len(flushed_audio) / 16000, msg_type
+                        )
+                        await websocket.send_text(
+                            json.dumps({
+                                "type": "status",
+                                "state": "thinking",
+                                "status": "thinking",
+                            })
+                        )
+                        try:
+                            transcribed_text = await asyncio.to_thread(
+                                shared_stt.transcribe, flushed_audio, 3
+                            )
+                        except Exception as err:
+                            logger.error("STT transcription error on flush: %s", err)
+                            transcribed_text = ""
+
+                        logger.info("Flush STT transcript: '%s'", transcribed_text)
+                        clean_transcribed = transcribed_text.strip() if transcribed_text else ""
+                        if clean_transcribed:
+                            await websocket.send_text(
+                                json.dumps({
+                                    "type": "transcript",
+                                    "text": clean_transcribed,
+                                    "is_final": True,
+                                })
+                            )
+                            await process_utterance(clean_transcribed)
+                        else:
+                            await websocket.send_text(
+                                json.dumps({
+                                    "type": "agent_reply",
+                                    "text": "No speech detected in the recording. Try speaking closer to the microphone.",
+                                })
+                            )
+                            await websocket.send_text(
+                                json.dumps({
+                                    "type": "status",
+                                    "state": "idle",
+                                    "status": "ready",
+                                })
+                            )
+                    else:
+                        await websocket.send_text(
+                            json.dumps({
+                                "type": "status",
+                                "state": "idle",
+                                "status": "ready",
+                            })
+                        )
                 elif msg_type in ("text", "text_query", "prompt"):
                     user_text = payload.get("text") or payload.get("prompt") or ""
                     user_text = str(user_text).strip()
                     if user_text:
-                        await websocket.send_text(
-                            json.dumps({
-                                "type": "transcript",
-                                "text": user_text,
-                                "is_final": True,
-                            })
-                        )
+                        # Real typed prompt - do NOT emit a fake 'transcript' event.
+                        # The client already displays this in the chat history.
                         await process_utterance(user_text)
                     else:
                         await websocket.send_text(
