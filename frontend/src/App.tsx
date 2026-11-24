@@ -205,6 +205,11 @@ function DiagramCanvas() {
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
+  // Track typed prompts to prevent duplicate voice bubbles from backend echoes
+  const recentTypedPromptRef = useRef<string>('');
+  const recentTypedTimeRef = useRef<number>(0);
+  const lastMicStopTimeRef = useRef<number>(0);
+
   const wsRef = useRef<WebSocket | null>(null);
   const audioContextRef = useRef<AudioContext | null>(null);
   const audioStreamRef = useRef<MediaStream | null>(null);
@@ -302,6 +307,7 @@ function DiagramCanvas() {
 
     // 3. Clear partial text and reset state immediately to Ready
     clearThinkingTimeout();
+    lastMicStopTimeRef.current = Date.now();
     setPartialTranscript('');
     setIsMicActive(false);
     setMicLevel(0);
@@ -498,19 +504,43 @@ function DiagramCanvas() {
           } else if (data.type === 'transcript') {
             clearThinkingTimeout();
             setPartialTranscript('');
-            if (data.text) {
-              setTranscript(data.text);
-              setMessages((prev) => [
+            const textClean = (data.text || '').trim();
+            if (!textClean) return;
+
+            // 1. Guard against echoes of typed prompts sent within 20s
+            const isRecentTypedEcho =
+              recentTypedPromptRef.current &&
+              (Date.now() - recentTypedTimeRef.current < 20000) &&
+              (textClean.toLowerCase() === recentTypedPromptRef.current ||
+                recentTypedPromptRef.current.includes(textClean.toLowerCase()) ||
+                textClean.toLowerCase().includes(recentTypedPromptRef.current));
+
+            // 2. Guard: Voice bubble requires the microphone to have been active
+            const wasMicUsed = isMicActive || (Date.now() - lastMicStopTimeRef.current < 12000);
+
+            if (isRecentTypedEcho || !wasMicUsed) {
+              console.log('Ignored non-voice transcript echo from backend:', textClean);
+              return;
+            }
+
+            // 3. Deduplicate: Never create duplicate identical user messages consecutively
+            setMessages((prev) => {
+              const lastMsg = prev[prev.length - 1];
+              if (lastMsg && lastMsg.role === 'user' && lastMsg.text.trim().toLowerCase() === textClean.toLowerCase()) {
+                return prev;
+              }
+              return [
                 ...prev,
                 {
                   id: `voice-${Date.now()}`,
                   role: 'user',
-                  text: data.text,
+                  text: textClean,
                   source: 'voice',
                   timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
                 },
-              ]);
-            }
+              ];
+            });
+            setTranscript(textClean);
           } else if (data.type === 'agent_reply') {
             clearThinkingTimeout();
             if (data.text) {
@@ -819,6 +849,9 @@ function DiagramCanvas() {
     setIsSubmitting(true);
     setMicError(null);
     stopAudioPlayback();
+
+    recentTypedPromptRef.current = query.trim().toLowerCase();
+    recentTypedTimeRef.current = Date.now();
 
     const userMsg: ChatMessage = {
       id: `user-${Date.now()}`,
