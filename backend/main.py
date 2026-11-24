@@ -220,7 +220,11 @@ async def prompt_endpoint(req: PromptRequest):
 
     b64_audio = None
     try:
-        wav_bytes = await asyncio.to_thread(shared_tts.synthesize_wav, agent_reply)
+        try:
+            asyncio.get_running_loop()
+            wav_bytes = await asyncio.to_thread(shared_tts.synthesize_wav, agent_reply)
+        except RuntimeError:
+            wav_bytes = shared_tts.synthesize_wav(agent_reply)
         if wav_bytes:
             b64_audio = base64.b64encode(wav_bytes).decode("ascii")
     except Exception as err:
@@ -232,6 +236,39 @@ async def prompt_endpoint(req: PromptRequest):
         "diagram": shared_diagram.to_dict(),
         "audio": b64_audio,
     }
+
+
+class TTSRequest(BaseModel):
+    text: str
+    voice: Optional[str] = None
+
+
+@app.post("/api/tts")
+async def tts_endpoint(req: TTSRequest):
+    """Synthesizes text to 24kHz WAV audio on demand."""
+    clean_text = (req.text or "").strip()
+    if not clean_text:
+        return {"status": "error", "message": "Text cannot be empty.", "audio": None}
+    try:
+        try:
+            asyncio.get_running_loop()
+            wav_bytes = await asyncio.to_thread(shared_tts.synthesize_wav, clean_text)
+        except RuntimeError:
+            wav_bytes = shared_tts.synthesize_wav(clean_text)
+        if wav_bytes:
+            b64_audio = base64.b64encode(wav_bytes).decode("ascii")
+            return {
+                "status": "ok",
+                "audio": b64_audio,
+                "format": "wav",
+                "sample_rate": 24000,
+                "bytes": len(wav_bytes),
+            }
+        return {"status": "error", "message": "TTS synthesis returned no audio.", "audio": None}
+    except Exception as err:
+        import traceback
+        logger.error("TTS endpoint synthesis error: %s\n%s", err, traceback.format_exc())
+        return {"status": "error", "message": str(err), "audio": None}
 
 
 @app.websocket("/ws/voice")
@@ -357,9 +394,14 @@ async def websocket_voice_endpoint(websocket: WebSocket):
 
             # 4. Synthesize spoken reply with Kokoro TTS (in background thread)
             try:
-                wav_bytes = await asyncio.to_thread(shared_tts.synthesize_wav, agent_reply)
+                try:
+                    asyncio.get_running_loop()
+                    wav_bytes = await asyncio.to_thread(shared_tts.synthesize_wav, agent_reply)
+                except RuntimeError:
+                    wav_bytes = shared_tts.synthesize_wav(agent_reply)
                 if wav_bytes:
                     b64_audio = base64.b64encode(wav_bytes).decode("ascii")
+                    logger.info("Delivering TTS audio (%d bytes WAV) over WebSocket to client", len(wav_bytes))
                     await websocket.send_text(
                         json.dumps({
                             "type": "status",
@@ -371,13 +413,15 @@ async def websocket_voice_endpoint(websocket: WebSocket):
                             "type": "audio",
                             "data": b64_audio,
                             "format": "wav",
+                            "sample_rate": 24000,
                         })
                     )
                     has_spoken_audio = True
                 else:
-                    logger.info("TTS returned empty audio bytes (synthesis skipped or unavailable).")
+                    logger.info("TTS returned empty audio bytes for reply: '%s'", agent_reply[:60])
             except Exception as err:
-                logger.warning("TTS generation skipped: %s", err)
+                import traceback
+                logger.warning("TTS generation skipped: %s\n%s", err, traceback.format_exc())
 
         except Exception as unhandled_err:
             logger.error("Unhandled error processing utterance: %s", unhandled_err)

@@ -562,12 +562,33 @@ class OllamaAgent:
 
 def _configure_espeak_ng() -> None:
     """Configures espeak-ng library path for phonemizer on Windows if needed."""
+    # 1. Try bundled espeakng-loader if installed
+    try:
+        import espeakng_loader
+        lib_path = espeakng_loader.get_library_path()
+        if lib_path and os.path.exists(lib_path):
+            if "PHONEMIZER_ESPEAK_LIBRARY" not in os.environ:
+                os.environ["PHONEMIZER_ESPEAK_LIBRARY"] = lib_path
+            p_dir = os.path.dirname(lib_path)
+            if "PHONEMIZER_ESPEAK_PATH" not in os.environ:
+                os.environ["PHONEMIZER_ESPEAK_PATH"] = p_dir
+            if p_dir not in os.environ.get("PATH", ""):
+                os.environ["PATH"] = f"{p_dir};{os.environ.get('PATH', '')}"
+            logger.info("Auto-configured espeakng-loader library at: %s", lib_path)
+            return
+    except Exception:
+        pass
+
     if "PHONEMIZER_ESPEAK_LIBRARY" in os.environ:
         return
 
     custom_path = os.getenv("ESPEAK_LIBRARY_PATH")
     if custom_path and os.path.exists(custom_path):
         os.environ["PHONEMIZER_ESPEAK_LIBRARY"] = custom_path
+        c_dir = os.path.dirname(custom_path)
+        os.environ["PHONEMIZER_ESPEAK_PATH"] = c_dir
+        if c_dir not in os.environ.get("PATH", ""):
+            os.environ["PATH"] = f"{c_dir};{os.environ.get('PATH', '')}"
         logger.info("Using configured espeak-ng library: %s", custom_path)
         return
 
@@ -577,10 +598,16 @@ def _configure_espeak_ng() -> None:
             r"C:\Program Files\eSpeak NG\espeak-ng.dll",
             r"C:\Program Files (x86)\eSpeak NG\libespeak-ng.dll",
             r"C:\Program Files (x86)\eSpeak NG\espeak-ng.dll",
+            r"C:\eSpeak NG\libespeak-ng.dll",
+            r"C:\eSpeak NG\espeak-ng.dll",
         ]
         for candidate in common_candidates:
             if os.path.exists(candidate):
                 os.environ["PHONEMIZER_ESPEAK_LIBRARY"] = candidate
+                c_dir = os.path.dirname(candidate)
+                os.environ["PHONEMIZER_ESPEAK_PATH"] = c_dir
+                if c_dir not in os.environ.get("PATH", ""):
+                    os.environ["PATH"] = f"{c_dir};{os.environ.get('PATH', '')}"
                 logger.info("Auto-detected espeak-ng library at: %s", candidate)
                 break
 
@@ -601,7 +628,8 @@ class KokoroTTS:
                 self._pipeline = KPipeline(lang_code='a')  # American English
                 logger.info("Kokoro TTS pipeline loaded successfully.")
             except Exception as e:
-                logger.warning("Kokoro TTS not available (%s). TTS output will be skipped.", e)
+                import traceback
+                logger.warning("Kokoro TTS not available (%s):\n%s", e, traceback.format_exc())
                 self._pipeline = None
         return self._pipeline
 
@@ -619,9 +647,11 @@ class KokoroTTS:
             generator = pipeline(clean_text, voice=self.voice, speed=1.0, split_pattern=r'\n+')
             audio_segments = []
             for _, _, audio in generator:
-                audio_segments.append(audio)
+                if audio is not None and len(audio) > 0:
+                    audio_segments.append(audio)
 
             if not audio_segments:
+                logger.warning("Kokoro TTS generator yielded no audio chunks for: %s", clean_text[:60])
                 return None
 
             combined_audio = np.concatenate(audio_segments)
@@ -629,14 +659,18 @@ class KokoroTTS:
             if sf is not None:
                 sf.write(buf, combined_audio, 24000, format="WAV")
             else:
-                # Fallback to standard library wave module
+                # Fallback to standard library wave module with 16-bit PCM conversion
                 int16_audio = (np.clip(combined_audio, -1.0, 1.0) * 32767).astype(np.int16)
                 with wave.open(buf, "wb") as wf:
                     wf.setnchannels(1)
                     wf.setsampwidth(2)
                     wf.setframerate(24000)
                     wf.writeframes(int16_audio.tobytes())
-            return buf.getvalue()
+
+            wav_bytes = buf.getvalue()
+            logger.info("Kokoro TTS synthesized %d audio bytes (WAV 24kHz) for: %s", len(wav_bytes), clean_text[:60])
+            return wav_bytes
         except Exception as e:
-            logger.error("Kokoro synthesis error: %s", e)
+            import traceback
+            logger.error("Kokoro synthesis error: %s\n%s", e, traceback.format_exc())
             return None

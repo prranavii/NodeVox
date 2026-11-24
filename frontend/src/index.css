@@ -787,6 +787,46 @@ html, body, #root {
   color: var(--text-main);
 }
 
+.chat-icon-btn.voice-on {
+  color: var(--accent-emerald);
+}
+
+.chat-icon-btn.voice-on:hover {
+  background: rgba(52, 211, 153, 0.15);
+  border-color: rgba(52, 211, 153, 0.3);
+}
+
+.chat-icon-btn.voice-off {
+  color: #f87171;
+  opacity: 0.75;
+}
+
+.chat-icon-btn.voice-off:hover {
+  background: rgba(239, 68, 68, 0.15);
+  border-color: rgba(239, 68, 68, 0.3);
+  opacity: 1;
+}
+
+.msg-speaker-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 4px;
+  background: rgba(56, 189, 248, 0.1);
+  border: 1px solid rgba(56, 189, 248, 0.2);
+  color: var(--accent-cyan);
+  cursor: pointer;
+  margin-left: 4px;
+  transition: all 0.2s ease;
+}
+
+.msg-speaker-icon-btn:hover {
+  background: rgba(56, 189, 248, 0.25);
+  transform: scale(1.1);
+}
+
 .chat-messages-container {
   flex: 1;
   overflow-y: auto;

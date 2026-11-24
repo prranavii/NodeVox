@@ -39,6 +39,7 @@ import {
   Bot,
   User,
   Volume2,
+  VolumeX,
   RotateCcw,
   PanelRightClose,
   PanelLeftClose,
@@ -332,10 +333,19 @@ function DiagramCanvas() {
   const audioInputRef = useRef<MediaStreamAudioSourceNode | null>(null);
   const processorRef = useRef<ScriptProcessorNode | null>(null);
 
+  // Voice Replies (Speaker toggle) state - defaults to true (enabled)
+  const [isVoiceRepliesEnabled, setIsVoiceRepliesEnabled] = useState<boolean>(true);
+  const isVoiceRepliesEnabledRef = useRef<boolean>(true);
+  useEffect(() => {
+    isVoiceRepliesEnabledRef.current = isVoiceRepliesEnabled;
+  }, [isVoiceRepliesEnabled]);
+
   // Playback queue for sequential, non-overlapping TTS playback
   const audioPlayQueue = useRef<ArrayBuffer[]>([]);
   const isPlayingAudio = useRef<boolean>(false);
   const playbackContextRef = useRef<AudioContext | null>(null);
+  const currentSourceNodeRef = useRef<AudioBufferSourceNode | null>(null);
+  const currentAudioElementRef = useRef<HTMLAudioElement | null>(null);
 
   const scrollToBottom = useCallback((smooth = true) => {
     if (messagesEndRef.current) {
@@ -360,9 +370,23 @@ function DiagramCanvas() {
     []
   );
 
-  // Stop and purge queued TTS audio playback immediately
+  // Stop and purge queued TTS audio playback immediately (clean barge-in)
   const stopAudioPlayback = useCallback(() => {
     audioPlayQueue.current = [];
+    if (currentAudioElementRef.current) {
+      try {
+        currentAudioElementRef.current.pause();
+        currentAudioElementRef.current.currentTime = 0;
+      } catch {}
+      currentAudioElementRef.current = null;
+    }
+    if (currentSourceNodeRef.current) {
+      try {
+        currentSourceNodeRef.current.stop();
+        currentSourceNodeRef.current.disconnect();
+      } catch {}
+      currentSourceNodeRef.current = null;
+    }
     if (playbackContextRef.current && playbackContextRef.current.state !== 'closed') {
       try {
         playbackContextRef.current.close();
@@ -374,6 +398,16 @@ function DiagramCanvas() {
     isPlayingAudio.current = false;
     setAgentState(isMicActive ? 'listening' : 'idle');
   }, [isMicActive]);
+
+  const toggleVoiceReplies = useCallback(() => {
+    setIsVoiceRepliesEnabled((prev) => {
+      const next = !prev;
+      if (!next) {
+        stopAudioPlayback();
+      }
+      return next;
+    });
+  }, [stopAudioPlayback]);
 
   const thinkingTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -448,21 +482,26 @@ function DiagramCanvas() {
         const blob = new Blob([buf], { type: 'audio/wav' });
         const url = URL.createObjectURL(blob);
         const audio = new Audio(url);
+        currentAudioElementRef.current = audio;
         audio.onended = () => {
+          currentAudioElementRef.current = null;
           URL.revokeObjectURL(url);
           playNextAudio();
         };
         audio.onerror = (e) => {
+          currentAudioElementRef.current = null;
           console.warn('HTMLAudio fallback playback error:', e);
           URL.revokeObjectURL(url);
           playNextAudio();
         };
         audio.play().catch((err) => {
+          currentAudioElementRef.current = null;
           console.warn('HTMLAudio play() was prevented by browser autoplay policy:', err);
           URL.revokeObjectURL(url);
           playNextAudio();
         });
       } catch (err) {
+        currentAudioElementRef.current = null;
         console.error('HTMLAudio fallback initialization error:', err);
         playNextAudio();
       }
@@ -485,18 +524,22 @@ function DiagramCanvas() {
         (audioBuffer) => {
           try {
             const source = ctx.createBufferSource();
+            currentSourceNodeRef.current = source;
             source.buffer = audioBuffer;
             source.connect(ctx.destination);
             source.onended = () => {
+              currentSourceNodeRef.current = null;
               playNextAudio();
             };
             source.start(0);
           } catch (sourceErr) {
+            currentSourceNodeRef.current = null;
             console.warn('Web Audio source node playback failed, using HTMLAudio fallback:', sourceErr);
             playViaHtmlAudio(bufferCopy);
           }
         },
         (decodeErr) => {
+          currentSourceNodeRef.current = null;
           console.warn('AudioContext decodeAudioData error, falling back to HTMLAudioElement:', decodeErr);
           playViaHtmlAudio(bufferCopy);
         }
@@ -505,7 +548,7 @@ function DiagramCanvas() {
       console.warn('AudioContext setup error, falling back to HTMLAudioElement:', e);
       playViaHtmlAudio(arrayBuffer);
     }
-  }, []);
+  }, [isMicActive]);
 
   const queueAudioForPlayback = useCallback((base64Wav: string) => {
     try {
@@ -528,9 +571,42 @@ function DiagramCanvas() {
   const handleReplayAudio = useCallback(
     (audioBase64?: string) => {
       if (!audioBase64) return;
+      stopAudioPlayback();
       queueAudioForPlayback(audioBase64);
     },
-    [queueAudioForPlayback]
+    [queueAudioForPlayback, stopAudioPlayback]
+  );
+
+  const handleReplayMessage = useCallback(
+    async (msg: ChatMessage) => {
+      stopAudioPlayback();
+      if (msg.audioBase64) {
+        queueAudioForPlayback(msg.audioBase64);
+        return;
+      }
+      try {
+        setAgentState('speaking');
+        const res = await fetch(`${HTTP_BACKEND_URL}/api/tts`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text: msg.text }),
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        if (data.audio) {
+          setMessages((prev) =>
+            prev.map((m) => (m.id === msg.id ? { ...m, audioBase64: data.audio } : m))
+          );
+          queueAudioForPlayback(data.audio);
+        } else {
+          setAgentState(isMicActive ? 'listening' : 'idle');
+        }
+      } catch (err) {
+        console.warn('On-demand TTS playback error:', err);
+        setAgentState(isMicActive ? 'listening' : 'idle');
+      }
+    },
+    [isMicActive, queueAudioForPlayback, stopAudioPlayback]
   );
 
   // Apply automatic Dagre layout
@@ -877,7 +953,9 @@ function DiagramCanvas() {
           } else if (data.type === 'audio') {
             clearThinkingTimeout();
             if (data.data) {
-              queueAudioForPlayback(data.data);
+              if (isVoiceRepliesEnabledRef.current) {
+                queueAudioForPlayback(data.data);
+              }
               setMessages((prev) => {
                 const updated = [...prev];
                 for (let i = updated.length - 1; i >= 0; i--) {
@@ -1224,7 +1302,11 @@ function DiagramCanvas() {
         ]);
       }
       if (result.audio) {
-        queueAudioForPlayback(result.audio);
+        if (isVoiceRepliesEnabledRef.current) {
+          queueAudioForPlayback(result.audio);
+        } else {
+          setAgentState('idle');
+        }
       } else {
         setAgentState('idle');
       }
@@ -1597,6 +1679,13 @@ function DiagramCanvas() {
               </div>
               <div className="chat-header-actions">
                 <button
+                  onClick={toggleVoiceReplies}
+                  className={`chat-icon-btn voice-toggle-btn ${isVoiceRepliesEnabled ? 'voice-on' : 'voice-off'}`}
+                  title={isVoiceRepliesEnabled ? 'Voice Replies: ON (click to mute)' : 'Voice Replies: OFF (click to unmute)'}
+                >
+                  {isVoiceRepliesEnabled ? <Volume2 size={15} /> : <VolumeX size={15} />}
+                </button>
+                <button
                   onClick={handleClearChat}
                   className="chat-icon-btn"
                   title="Clear conversation history"
@@ -1638,6 +1727,13 @@ function DiagramCanvas() {
                           <>
                             <Bot size={13} className="msg-author-icon" />
                             <span>NodeVox</span>
+                            <button
+                              onClick={() => handleReplayMessage(msg)}
+                              className="msg-speaker-icon-btn"
+                              title="Replay spoken response"
+                            >
+                              <Volume2 size={12} />
+                            </button>
                           </>
                         )}
                       </div>
@@ -1651,7 +1747,7 @@ function DiagramCanvas() {
                     {msg.audioBase64 && (
                       <div className="msg-audio-bar">
                         <button
-                          onClick={() => handleReplayAudio(msg.audioBase64)}
+                          onClick={() => handleReplayMessage(msg)}
                           className="msg-replay-btn"
                           title="Replay spoken voice"
                         >

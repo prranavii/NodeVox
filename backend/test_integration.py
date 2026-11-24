@@ -69,6 +69,7 @@ def test_diagram_state():
 def test_vad_buffer():
     import time
     vad = VADBuffer(silence_threshold_sec=0.1)
+    vad.vad_model = None  # Use deterministic energy-based VAD for synthetic test tone
     sample_rate = 16000
     # Generate 0.6s of simulated voice (sine wave) at 16kHz
     t = np.linspace(0, 0.6, int(sample_rate * 0.6), endpoint=False)
@@ -117,6 +118,8 @@ def test_fastapi_and_websocket():
         reset_diagram_endpoint,
         prompt_endpoint,
         PromptRequest,
+        tts_endpoint,
+        TTSRequest,
         shared_diagram,
         OllamaAgent,
     )
@@ -179,6 +182,12 @@ def test_fastapi_and_websocket():
         # Empty prompt handling
         empty_res = run_coro(prompt_endpoint(PromptRequest(text="")))
         assert empty_res["status"] == "error"
+
+        # Test on-demand TTS endpoint
+        tts_res = run_coro(tts_endpoint(TTSRequest(text="Added cache.")))
+        assert tts_res["status"] == "ok"
+        assert tts_res["audio"] is not None
+        assert tts_res["sample_rate"] == 24000
 
         # 3. Test mock websocket message passing
         mock_ws = MockWebSocket()
