@@ -41,7 +41,13 @@ import {
   Volume2,
   RotateCcw,
   PanelRightClose,
+  PanelLeftClose,
   Keyboard,
+  FolderGit2,
+  Plus,
+  Edit2,
+  FileText,
+  X,
 } from 'lucide-react';
 
 import { getLayoutedElements } from './layout';
@@ -146,6 +152,67 @@ export interface ChatMessage {
   audioBase64?: string;
 }
 
+export interface CanvasFile {
+  id: string;
+  title: string;
+  nodes: Node[];
+  edges: Edge[];
+  messages: ChatMessage[];
+  updatedAt: number;
+  layoutDirection?: 'LR' | 'TB';
+}
+
+const CANVASES_STORAGE_KEY = 'nodevox_canvases_v1';
+const ACTIVE_CANVAS_STORAGE_KEY = 'nodevox_active_canvas_id_v1';
+
+export const createDefaultCanvas = (title = 'Untitled Architecture 1'): CanvasFile => ({
+  id: `canvas-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+  title,
+  nodes: [],
+  edges: [],
+  messages: [
+    {
+      id: 'welcome-message',
+      role: 'assistant',
+      text: "Hello! I'm NodeVox, your real-time voice system design partner. Speak into your microphone or type architecture updates, and I'll mutate and lay out your live diagram.",
+      timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+    },
+  ],
+  updatedAt: Date.now(),
+});
+
+export const formatCanvasDate = (timestamp: number): string => {
+  const diff = Date.now() - timestamp;
+  if (diff < 60000) return 'Just now';
+  if (diff < 3600000) return `${Math.floor(diff / 60000)}m ago`;
+  if (diff < 86400000) return `${Math.floor(diff / 3600000)}h ago`;
+  return new Date(timestamp).toLocaleDateString([], { month: 'short', day: 'numeric' });
+};
+
+const loadInitialCanvases = (): { canvases: CanvasFile[]; activeId: string } => {
+  try {
+    const raw = localStorage.getItem(CANVASES_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        const savedActiveId = localStorage.getItem(ACTIVE_CANVAS_STORAGE_KEY);
+        const activeExists = parsed.some((c) => c.id === savedActiveId);
+        return {
+          canvases: parsed,
+          activeId: activeExists ? savedActiveId! : parsed[0].id,
+        };
+      }
+    }
+  } catch (err) {
+    console.warn('Failed to load canvases from localStorage:', err);
+  }
+  const defaultCanvas = createDefaultCanvas('Untitled Architecture 1');
+  return {
+    canvases: [defaultCanvas],
+    activeId: defaultCanvas.id,
+  };
+};
+
 export const cleanAssistantReply = (text: string): string => {
   if (!text) return 'Updated the diagram.';
   // Strip raw JSON tool-call blocks if present
@@ -182,9 +249,64 @@ const INITIAL_MESSAGES: ChatMessage[] = [
 ];
 
 function DiagramCanvas() {
-  const [nodes, setNodes, onNodesChange] = useNodesState<Node>([]);
-  const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([]);
+  const [initialData] = useState(() => loadInitialCanvases());
+  const [canvases, setCanvases] = useState<CanvasFile[]>(initialData.canvases);
+  const [activeCanvasId, setActiveCanvasId] = useState<string>(initialData.activeId);
+  const [isFilesOpen, setIsFilesOpen] = useState<boolean>(true);
+
+  // Active canvas accessor
+  const activeCanvas = useMemo(() => {
+    return canvases.find((c) => c.id === activeCanvasId) || canvases[0] || initialData.canvases[0];
+  }, [canvases, activeCanvasId, initialData.canvases]);
+
+  const activeCanvasIdRef = useRef<string>(activeCanvasId);
+  useEffect(() => {
+    activeCanvasIdRef.current = activeCanvasId;
+  }, [activeCanvasId]);
+
+  const [nodes, setNodes, onNodesChange] = useNodesState<Node>(activeCanvas.nodes || []);
+  const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>(activeCanvas.edges || []);
   const { fitView } = useReactFlow();
+
+  // Dedicated Chat Sidebar state
+  const [isChatOpen, setIsChatOpen] = useState<boolean>(true);
+  const [messages, setMessages] = useState<ChatMessage[]>(
+    activeCanvas.messages && activeCanvas.messages.length > 0 ? activeCanvas.messages : INITIAL_MESSAGES
+  );
+  const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  // Inline rename state for canvases
+  const [editingCanvasId, setEditingCanvasId] = useState<string | null>(null);
+  const [editingTitle, setEditingTitle] = useState<string>('');
+
+  // Persist active canvas data into canvases array
+  useEffect(() => {
+    setCanvases((prev) =>
+      prev.map((c) =>
+        c.id === activeCanvasId
+          ? { ...c, nodes, edges, messages, updatedAt: Date.now() }
+          : c
+      )
+    );
+  }, [nodes, edges, messages, activeCanvasId]);
+
+  // Persist canvases list and active ID to localStorage
+  useEffect(() => {
+    try {
+      localStorage.setItem(CANVASES_STORAGE_KEY, JSON.stringify(canvases));
+    } catch (err) {
+      console.warn('Failed to save canvases to localStorage:', err);
+    }
+  }, [canvases]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(ACTIVE_CANVAS_STORAGE_KEY, activeCanvasId);
+    } catch (err) {
+      console.warn('Failed to save active canvas ID to localStorage:', err);
+    }
+  }, [activeCanvasId]);
 
   const [wsStatus, setWsStatus] = useState<'connecting' | 'connected' | 'disconnected'>('disconnected');
   const [wsNotice, setWsNotice] = useState<string | null>(null);
@@ -198,12 +320,6 @@ function DiagramCanvas() {
   const [agentReply, setAgentReply] = useState<string>('Ready to diagram. Speak or type your architecture.');
   const [manualText, setManualText] = useState<string>('');
   const [copied, setCopied] = useState<boolean>(false);
-
-  // Dedicated Chat Sidebar state
-  const [isChatOpen, setIsChatOpen] = useState<boolean>(true);
-  const [messages, setMessages] = useState<ChatMessage[]>(INITIAL_MESSAGES);
-  const messagesEndRef = useRef<HTMLDivElement | null>(null);
-  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   // Track typed prompts to prevent duplicate voice bubbles from backend echoes
   const recentTypedPromptRef = useRef<string>('');
@@ -459,6 +575,165 @@ function DiagramCanvas() {
     [applyLayout]
   );
 
+  // Canvas Switch Handler
+  const handleSelectCanvas = useCallback(
+    (canvasId: string) => {
+      if (canvasId === activeCanvasIdRef.current) return;
+      stopAudioPlayback();
+      if (isMicActive) {
+        stopMicrophone();
+      }
+      const target = canvases.find((c) => c.id === canvasId);
+      if (!target) return;
+
+      setActiveCanvasId(canvasId);
+      activeCanvasIdRef.current = canvasId;
+      setNodes(target.nodes || []);
+      setEdges(target.edges || []);
+      setMessages(target.messages && target.messages.length > 0 ? target.messages : INITIAL_MESSAGES);
+      setTranscript('');
+      setPartialTranscript('');
+      setAgentState('idle');
+
+      // Sync active canvas with backend over WebSocket
+      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+        try {
+          wsRef.current.send(
+            JSON.stringify({
+              type: 'set_canvas',
+              canvas_id: canvasId,
+              nodes: (target.nodes || []).map((n) => ({ id: n.id, data: n.data })),
+              edges: (target.edges || []).map((e) => ({
+                id: e.id,
+                source: e.source,
+                target: e.target,
+                label: e.label,
+              })),
+            })
+          );
+        } catch (err) {
+          console.warn('Failed to sync canvas switch over WebSocket:', err);
+        }
+      }
+
+      // Sync active canvas with backend HTTP endpoint
+      fetch(`${HTTP_BACKEND_URL}/api/canvas`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          canvas_id: canvasId,
+          nodes: (target.nodes || []).map((n) => ({ id: n.id, data: n.data })),
+          edges: (target.edges || []).map((e) => ({
+            id: e.id,
+            source: e.source,
+            target: e.target,
+            label: e.label,
+          })),
+        }),
+      }).catch(() => {});
+
+      setTimeout(() => {
+        fitView({ padding: 0.25, duration: 300 });
+      }, 50);
+    },
+    [canvases, fitView, isMicActive, stopAudioPlayback, stopMicrophone]
+  );
+
+  // Create New Canvas Handler
+  const handleCreateCanvas = useCallback(() => {
+    stopAudioPlayback();
+    if (isMicActive) {
+      stopMicrophone();
+    }
+    const nextNum = canvases.length + 1;
+    const newCanvas = createDefaultCanvas(`Untitled Architecture ${nextNum}`);
+    setCanvases((prev) => [newCanvas, ...prev]);
+    setActiveCanvasId(newCanvas.id);
+    activeCanvasIdRef.current = newCanvas.id;
+    setNodes([]);
+    setEdges([]);
+    setMessages(newCanvas.messages);
+    setTranscript('');
+    setPartialTranscript('');
+    setAgentState('idle');
+
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      try {
+        wsRef.current.send(
+          JSON.stringify({
+            type: 'set_canvas',
+            canvas_id: newCanvas.id,
+            nodes: [],
+            edges: [],
+          })
+        );
+      } catch {}
+    }
+
+    fetch(`${HTTP_BACKEND_URL}/api/canvas`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        canvas_id: newCanvas.id,
+        nodes: [],
+        edges: [],
+      }),
+    }).catch(() => {});
+  }, [canvases.length, isMicActive, stopAudioPlayback, stopMicrophone]);
+
+  // Inline Rename Handlers
+  const handleStartRename = useCallback((canvas: CanvasFile, e: React.MouseEvent) => {
+    e.stopPropagation();
+    setEditingCanvasId(canvas.id);
+    setEditingTitle(canvas.title);
+  }, []);
+
+  const handleSaveRename = useCallback(
+    (canvasId: string) => {
+      const cleanTitle = editingTitle.trim() || 'Untitled Architecture';
+      setCanvases((prev) =>
+        prev.map((c) => (c.id === canvasId ? { ...c, title: cleanTitle, updatedAt: Date.now() } : c))
+      );
+      setEditingCanvasId(null);
+      setEditingTitle('');
+    },
+    [editingTitle]
+  );
+
+  // Delete Canvas Handler
+  const handleDeleteCanvas = useCallback(
+    (canvasId: string, e: React.MouseEvent) => {
+      e.stopPropagation();
+      const targetCanvas = canvases.find((c) => c.id === canvasId);
+      const name = targetCanvas ? targetCanvas.title : 'this canvas';
+      if (!window.confirm(`Are you sure you want to delete "${name}"?`)) {
+        return;
+      }
+
+      const remaining = canvases.filter((c) => c.id !== canvasId);
+      if (remaining.length === 0) {
+        const fresh = createDefaultCanvas('Untitled Architecture 1');
+        setCanvases([fresh]);
+        setActiveCanvasId(fresh.id);
+        activeCanvasIdRef.current = fresh.id;
+        setNodes([]);
+        setEdges([]);
+        setMessages(fresh.messages);
+      } else {
+        setCanvases(remaining);
+        if (canvasId === activeCanvasIdRef.current) {
+          const nextActive = remaining[0];
+          setActiveCanvasId(nextActive.id);
+          activeCanvasIdRef.current = nextActive.id;
+          setNodes(nextActive.nodes || []);
+          setEdges(nextActive.edges || []);
+          setMessages(nextActive.messages && nextActive.messages.length > 0 ? nextActive.messages : INITIAL_MESSAGES);
+        }
+      }
+    },
+    [canvases]
+  );
+
   // Connect to WebSocket backend with clean reconnection
   useEffect(() => {
     let reconnectTimeout: ReturnType<typeof setTimeout> | null = null;
@@ -478,6 +753,16 @@ function DiagramCanvas() {
         setWsStatus('connected');
         setWsNotice(null);
         console.log('Connected to NodeVox backend WebSocket at', WS_BACKEND_URL);
+
+        // Sync active canvas with backend on connection
+        try {
+          ws.send(
+            JSON.stringify({
+              type: 'set_canvas',
+              canvas_id: activeCanvasIdRef.current,
+            })
+          );
+        } catch {}
       };
 
       ws.onmessage = (event) => {
@@ -485,7 +770,39 @@ function DiagramCanvas() {
           const data = JSON.parse(event.data);
           if (data.type === 'diagram_update') {
             clearThinkingTimeout();
-            updateDiagramFromData(data.diagram);
+            if (data.canvas_id && data.canvas_id !== activeCanvasIdRef.current) {
+              // Update background canvas in memory
+              setCanvases((prev) =>
+                prev.map((c) =>
+                  c.id === data.canvas_id
+                    ? {
+                        ...c,
+                        nodes: (data.diagram?.nodes || []).map((n: any) => ({
+                          id: n.id,
+                          type: 'default',
+                          data: {
+                            label: n.data?.label || n.id,
+                            category: n.data?.category || 'service',
+                            metadata: n.data?.metadata || {},
+                          },
+                          position: { x: 0, y: 0 },
+                        })),
+                        edges: (data.diagram?.edges || []).map((e: any) => ({
+                          id: e.id,
+                          source: e.source,
+                          target: e.target,
+                          label: e.label || '',
+                          animated: true,
+                          style: { stroke: '#38bdf8', strokeWidth: 2 },
+                        })),
+                        updatedAt: Date.now(),
+                      }
+                    : c
+                )
+              );
+            } else {
+              updateDiagramFromData(data.diagram);
+            }
           } else if (data.type === 'partial_transcript') {
             if (data.text) {
               setPartialTranscript(data.text);
@@ -796,10 +1113,12 @@ function DiagramCanvas() {
     setEdges([]);
 
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({ type: 'reset' }));
+      wsRef.current.send(JSON.stringify({ type: 'reset', canvas_id: activeCanvasIdRef.current }));
     } else {
       try {
-        await fetch(`${HTTP_BACKEND_URL}/api/reset`, { method: 'POST' });
+        await fetch(`${HTTP_BACKEND_URL}/api/reset?canvas_id=${encodeURIComponent(activeCanvasIdRef.current)}`, {
+          method: 'POST',
+        });
       } catch (err) {
         console.warn('HTTP reset fallback failed:', err);
       }
@@ -865,7 +1184,7 @@ function DiagramCanvas() {
     // 1. Try sending over WebSocket if open
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       try {
-        wsRef.current.send(JSON.stringify({ type: 'text', text: query }));
+        wsRef.current.send(JSON.stringify({ type: 'text', text: query, canvas_id: activeCanvasIdRef.current }));
         return;
       } catch (err) {
         console.warn('WebSocket send failed, falling back to HTTP /api/prompt:', err);
@@ -879,7 +1198,7 @@ function DiagramCanvas() {
         headers: {
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ text: query }),
+        body: JSON.stringify({ text: query, canvas_id: activeCanvasIdRef.current }),
       });
 
       if (!response.ok) {
@@ -952,6 +1271,12 @@ function DiagramCanvas() {
           </div>
           <span className="brand-title">NodeVox</span>
           <span className="brand-tag">100% Local</span>
+
+          {/* Active Canvas Badge */}
+          <div className="active-canvas-badge" title={`Active Canvas: ${activeCanvas.title}`}>
+            <FileText size={13} />
+            <span className="active-canvas-badge-name">{activeCanvas.title}</span>
+          </div>
         </div>
 
         {/* Status Hub */}
@@ -1044,6 +1369,16 @@ function DiagramCanvas() {
           </button>
 
           <button
+            onClick={() => setIsFilesOpen(!isFilesOpen)}
+            className={`action-btn canvases-toggle-btn ${isFilesOpen ? 'active' : ''}`}
+            title={isFilesOpen ? 'Collapse Canvases Sidebar' : 'Open Canvases Sidebar'}
+          >
+            <FolderGit2 size={14} />
+            <span>Canvases</span>
+            <span className="action-pill-count">{canvases.length}</span>
+          </button>
+
+          <button
             onClick={() => setIsChatOpen(!isChatOpen)}
             className={`action-btn chat-toggle-btn ${isChatOpen ? 'active' : ''}`}
             title={isChatOpen ? 'Collapse Chat Sidebar' : 'Open Chat Sidebar'}
@@ -1055,10 +1390,125 @@ function DiagramCanvas() {
         </div>
       </header>
 
-      {/* Workspace Split: Flow Canvas on Left + Dedicated Chat Sidebar on Right */}
+      {/* Workspace Split: Files Sidebar on Left + Flow Canvas in Center + Dedicated Chat Sidebar on Right */}
       <div className="workspace-container">
+        {/* Canvases / Files Sidebar on Left */}
+        {isFilesOpen && (
+          <aside className="canvases-sidebar">
+            <div className="canvases-sidebar-header">
+              <div className="canvases-title-group">
+                <div className="canvases-folder-icon">
+                  <FolderGit2 size={16} />
+                </div>
+                <div className="canvases-title-text">
+                  <h3>Canvases</h3>
+                  <span className="canvases-subtitle">{canvases.length} files</span>
+                </div>
+              </div>
+              <button
+                onClick={() => setIsFilesOpen(false)}
+                className="chat-icon-btn"
+                title="Collapse Canvases Sidebar"
+              >
+                <PanelLeftClose size={15} />
+              </button>
+            </div>
+
+            <div className="canvases-action-bar">
+              <button
+                onClick={handleCreateCanvas}
+                className="new-canvas-btn"
+                title="Create a new architecture canvas"
+              >
+                <Plus size={14} />
+                <span>New Canvas</span>
+              </button>
+            </div>
+
+            <div className="canvases-list">
+              {canvases.map((c) => {
+                const isActive = c.id === activeCanvasId;
+                const isEditing = editingCanvasId === c.id;
+
+                return (
+                  <div
+                    key={c.id}
+                    onClick={() => handleSelectCanvas(c.id)}
+                    className={`canvas-list-item ${isActive ? 'active' : ''}`}
+                    title={c.title}
+                  >
+                    <div className="canvas-item-icon">
+                      <FileText size={15} />
+                    </div>
+
+                    <div className="canvas-item-content">
+                      {isEditing ? (
+                        <input
+                          autoFocus
+                          type="text"
+                          value={editingTitle}
+                          onChange={(e) => setEditingTitle(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              handleSaveRename(c.id);
+                            } else if (e.key === 'Escape') {
+                              setEditingCanvasId(null);
+                            }
+                          }}
+                          onBlur={() => handleSaveRename(c.id)}
+                          onClick={(e) => e.stopPropagation()}
+                          className="canvas-rename-input"
+                        />
+                      ) : (
+                        <span
+                          className="canvas-item-title"
+                          onDoubleClick={(e) => handleStartRename(c, e)}
+                        >
+                          {c.title}
+                        </span>
+                      )}
+                      <span className="canvas-item-stats">
+                        {c.nodes?.length || 0} nodes • {formatCanvasDate(c.updatedAt)}
+                      </span>
+                    </div>
+
+                    <div className="canvas-item-actions">
+                      <button
+                        onClick={(e) => handleStartRename(c, e)}
+                        className="canvas-action-btn"
+                        title="Rename canvas"
+                      >
+                        <Edit2 size={12} />
+                      </button>
+                      <button
+                        onClick={(e) => handleDeleteCanvas(c.id, e)}
+                        className="canvas-action-btn delete"
+                        title="Delete canvas"
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </aside>
+        )}
+
         {/* Main Flow Canvas */}
         <main className="canvas-container">
+          {/* Floating Pill when Canvases Sidebar is collapsed */}
+          {!isFilesOpen && (
+            <button
+              onClick={() => setIsFilesOpen(true)}
+              className="canvases-floating-open-btn"
+              title="Open Canvases Sidebar"
+            >
+              <FolderGit2 size={15} />
+              <span>Canvases</span>
+              <span className="action-pill-count">{canvases.length}</span>
+            </button>
+          )}
           <ReactFlow
             nodes={nodes}
             edges={edges}

@@ -192,6 +192,36 @@ class DiagramState:
             ]
         }
 
+    def load_from_dict(self, data: Dict[str, Any]) -> None:
+        """Loads nodes and edges from a serialized dictionary or React Flow state."""
+        self.nodes.clear()
+        self.edges.clear()
+        if not isinstance(data, dict):
+            return
+
+        raw_nodes = data.get("nodes", []) if isinstance(data.get("nodes"), list) else []
+        raw_edges = data.get("edges", []) if isinstance(data.get("edges"), list) else []
+
+        for n in raw_nodes:
+            if isinstance(n, dict):
+                nid = str(n.get("id") or "").strip()
+                if not nid:
+                    continue
+                data_dict = n.get("data") if isinstance(n.get("data"), dict) else {}
+                label = str(data_dict.get("label") or n.get("label") or nid).strip()
+                cat = str(data_dict.get("category") or n.get("category") or "service").strip()
+                meta = data_dict.get("metadata") if isinstance(data_dict.get("metadata"), dict) else {}
+                self.nodes[nid] = NodeData(id=nid, label=label, category=self._normalize_category(cat), metadata=meta)
+
+        for e in raw_edges:
+            if isinstance(e, dict):
+                src = str(e.get("source") or "").strip()
+                dst = str(e.get("target") or "").strip()
+                lbl = str(e.get("label") or "").strip()
+                eid = str(e.get("id") or f"{src}->{dst}").strip()
+                if src and dst:
+                    self.edges[eid] = EdgeData(id=eid, source=src, target=dst, label=lbl)
+
 
 # Ollama Native Tool / Function Definitions
 OLLAMA_TOOLS = [

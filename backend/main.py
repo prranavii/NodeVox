@@ -56,17 +56,40 @@ shared_tts = KokoroTTS(voice=KOKORO_VOICE)
 shared_diagram = DiagramState()
 active_connections: set[WebSocket] = set()
 
+# Multi-canvas in-memory store
+canvas_states: Dict[str, DiagramState] = {"default": shared_diagram}
+active_canvas_id: str = "default"
+
+
+def get_or_create_canvas(canvas_id: str) -> DiagramState:
+    global active_canvas_id
+    cid = str(canvas_id or "default").strip()
+    if not cid:
+        cid = "default"
+    if cid not in canvas_states:
+        canvas_states[cid] = DiagramState()
+    return canvas_states[cid]
+
 
 class PromptRequest(BaseModel):
     text: Optional[str] = None
     prompt: Optional[str] = None
+    canvas_id: Optional[str] = None
 
 
-async def broadcast_diagram_to_all(diagram_dict: Optional[dict] = None) -> None:
+class CanvasSyncRequest(BaseModel):
+    canvas_id: str
+    nodes: Optional[List[Dict[str, Any]]] = None
+    edges: Optional[List[Dict[str, Any]]] = None
+
+
+async def broadcast_diagram_to_all(diagram_dict: Optional[dict] = None, canvas_id: Optional[str] = None) -> None:
     """Pushes latest diagram state over WebSocket to all connected clients."""
+    global active_canvas_id
+    cid = canvas_id or active_canvas_id
     if diagram_dict is None:
-        diagram_dict = shared_diagram.to_dict()
-    payload = json.dumps({"type": "diagram_update", "diagram": diagram_dict})
+        diagram_dict = get_or_create_canvas(cid).to_dict()
+    payload = json.dumps({"type": "diagram_update", "diagram": diagram_dict, "canvas_id": cid})
     disconnected = set()
     for ws in list(active_connections):
         try:
@@ -97,23 +120,59 @@ async def health_check():
 
 
 @app.get("/api/diagram")
-async def get_diagram_endpoint():
+async def get_diagram_endpoint(canvas_id: Optional[str] = None):
     """Returns current live diagram state."""
+    cid = canvas_id or active_canvas_id
+    diagram = get_or_create_canvas(cid)
     return {
         "status": "ok",
-        "diagram": shared_diagram.to_dict(),
+        "canvas_id": cid,
+        "diagram": diagram.to_dict(),
+    }
+
+
+@app.get("/api/canvases")
+async def get_canvases_endpoint():
+    """Returns list of active canvas IDs."""
+    return {
+        "status": "ok",
+        "active_canvas_id": active_canvas_id,
+        "canvases": list(canvas_states.keys()),
+    }
+
+
+@app.post("/api/canvas")
+async def sync_canvas_endpoint(req: CanvasSyncRequest):
+    """Switches or updates an active canvas over HTTP."""
+    global active_canvas_id
+    cid = req.canvas_id or "default"
+    active_canvas_id = cid
+    diagram = get_or_create_canvas(cid)
+    if req.nodes is not None or req.edges is not None:
+        diagram.load_from_dict({"nodes": req.nodes or [], "edges": req.edges or []})
+    shared_diagram.load_from_dict(diagram.to_dict())
+    await broadcast_diagram_to_all(diagram.to_dict(), canvas_id=cid)
+    return {
+        "status": "ok",
+        "canvas_id": cid,
+        "diagram": diagram.to_dict(),
     }
 
 
 @app.post("/api/reset")
-async def reset_diagram_endpoint():
+async def reset_diagram_endpoint(canvas_id: Optional[str] = None):
     """Resets the live diagram state and notifies any connected WebSocket clients."""
-    shared_diagram.reset_diagram()
-    await broadcast_diagram_to_all(shared_diagram.to_dict())
+    global active_canvas_id
+    cid = canvas_id or active_canvas_id
+    diagram = get_or_create_canvas(cid)
+    diagram.reset_diagram()
+    shared_diagram.load_from_dict(diagram.to_dict())
+    await broadcast_diagram_to_all(diagram.to_dict(), canvas_id=cid)
     return {
         "status": "ok",
-        "message": "Diagram reset successfully.",
-        "diagram": shared_diagram.to_dict(),
+        "canvas_id": cid,
+        "message": f"Diagram for canvas '{cid}' reset successfully.",
+        "diagram": diagram.to_dict(),
     }
 
 
@@ -124,31 +183,40 @@ async def prompt_endpoint(req: PromptRequest):
     Provides a resilient fallback if WebSocket is reconnecting or unavailable.
     Mutates live diagram state, broadcasts updates, and returns the agent reply.
     """
+    global active_canvas_id
+    cid = req.canvas_id or active_canvas_id
+    active_canvas_id = cid
+    diagram = get_or_create_canvas(cid)
+    shared_diagram.load_from_dict(diagram.to_dict())
+
     user_text = (req.text or req.prompt or "").strip()
     if not user_text:
         return {
             "status": "error",
             "message": "Empty prompt provided.",
             "reply": "Please provide an architecture prompt or update.",
-            "diagram": shared_diagram.to_dict(),
+            "canvas_id": cid,
+            "diagram": diagram.to_dict(),
             "audio": None,
         }
 
     agent = OllamaAgent(host=OLLAMA_HOST, model=OLLAMA_MODEL)
     try:
         def sync_diagram_callback() -> None:
-            asyncio.create_task(broadcast_diagram_to_all(shared_diagram.to_dict()))
+            diagram.load_from_dict(shared_diagram.to_dict())
+            asyncio.create_task(broadcast_diagram_to_all(diagram.to_dict(), canvas_id=cid))
 
         agent_reply = await agent.chat(
             user_text=user_text,
             diagram=shared_diagram,
             on_diagram_change=sync_diagram_callback,
         )
+        diagram.load_from_dict(shared_diagram.to_dict())
     except Exception as err:
         logger.error("HTTP prompt processing error: %s", err)
         agent_reply = "I had trouble processing that request with the local language model."
 
-    await broadcast_diagram_to_all(shared_diagram.to_dict())
+    await broadcast_diagram_to_all(diagram.to_dict(), canvas_id=cid)
 
     b64_audio = None
     try:
@@ -176,6 +244,7 @@ async def websocket_voice_endpoint(websocket: WebSocket):
     Sends:
       - JSON events: status, transcript, diagram_update, agent_reply, audio
     """
+    global active_canvas_id
     await websocket.accept()
     active_connections.add(websocket)
     logger.info("WebSocket connection established with client. Total clients: %d", len(active_connections))
@@ -212,11 +281,16 @@ async def websocket_voice_endpoint(websocket: WebSocket):
     sum_sq_energy = 0.0
     sample_count = 0
 
+    session_canvas_id = active_canvas_id
+    curr_diag = get_or_create_canvas(session_canvas_id)
+    shared_diagram.load_from_dict(curr_diag.to_dict())
+
     # Send initial clean diagram state to client
     await websocket.send_text(
         json.dumps({
             "type": "diagram_update",
-            "diagram": shared_diagram.to_dict(),
+            "canvas_id": session_canvas_id,
+            "diagram": curr_diag.to_dict(),
         })
     )
     await websocket.send_text(
@@ -228,7 +302,8 @@ async def websocket_voice_endpoint(websocket: WebSocket):
 
     async def broadcast_diagram() -> None:
         """Pushes latest diagram state over WebSocket to all connected clients."""
-        await broadcast_diagram_to_all(shared_diagram.to_dict())
+        c_diag = get_or_create_canvas(session_canvas_id)
+        await broadcast_diagram_to_all(c_diag.to_dict(), canvas_id=session_canvas_id)
 
     async def process_utterance(text: str) -> None:
         """Processes transcribed or typed text through Ollama and TTS."""
@@ -247,8 +322,13 @@ async def websocket_voice_endpoint(websocket: WebSocket):
                 })
             )
 
+            # Ensure shared_diagram matches current session canvas
+            c_diag = get_or_create_canvas(session_canvas_id)
+            shared_diagram.load_from_dict(c_diag.to_dict())
+
             def sync_diagram_callback() -> None:
                 # Called synchronously inside agent tool execution; schedule async broadcast
+                c_diag.load_from_dict(shared_diagram.to_dict())
                 asyncio.create_task(broadcast_diagram())
 
             # 2. Call Ollama agent with tool calling
@@ -258,11 +338,13 @@ async def websocket_voice_endpoint(websocket: WebSocket):
                     diagram=shared_diagram,
                     on_diagram_change=sync_diagram_callback,
                 )
+                c_diag.load_from_dict(shared_diagram.to_dict())
             except Exception as err:
                 logger.error("Error during agent chat: %s", err)
                 agent_reply = "I had trouble processing that request with the local language model."
 
             # Ensure final diagram state is synced
+            c_diag.load_from_dict(shared_diagram.to_dict())
             await broadcast_diagram()
 
             # 3. Send spoken text reply to client
@@ -431,8 +513,27 @@ async def websocket_voice_endpoint(websocket: WebSocket):
 
                 if msg_type == "ping":
                     await websocket.send_text(json.dumps({"type": "pong"}))
+                elif msg_type == "set_canvas":
+                    target_canvas_id = str(payload.get("canvas_id") or "default").strip()
+                    logger.info("Client switched active canvas to '%s'", target_canvas_id)
+                    session_canvas_id = target_canvas_id
+                    active_canvas_id = target_canvas_id
+                    canvas_diag = get_or_create_canvas(target_canvas_id)
+                    if "nodes" in payload or "edges" in payload:
+                        canvas_diag.load_from_dict(payload)
+                    shared_diagram.load_from_dict(canvas_diag.to_dict())
+                    vad.reset()
+                    await websocket.send_text(
+                        json.dumps({
+                            "type": "diagram_update",
+                            "canvas_id": target_canvas_id,
+                            "diagram": canvas_diag.to_dict(),
+                        })
+                    )
                 elif msg_type == "reset":
-                    shared_diagram.reset_diagram()
+                    c_diag = get_or_create_canvas(session_canvas_id)
+                    c_diag.reset_diagram()
+                    shared_diagram.load_from_dict(c_diag.to_dict())
                     vad.reset()
                     agent.reset()
                     await broadcast_diagram()
@@ -440,7 +541,7 @@ async def websocket_voice_endpoint(websocket: WebSocket):
                         json.dumps({
                             "type": "status",
                             "state": "idle",
-                            "message": "Diagram reset successfully.",
+                            "message": f"Diagram for canvas '{session_canvas_id}' reset successfully.",
                         })
                     )
                 elif msg_type == "get_diagram":
