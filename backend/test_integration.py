@@ -220,12 +220,13 @@ def test_fastapi_and_websocket():
                 raise WebSocketDisconnect(code=1000)
 
         mock_full_ws = MockFullWebSocket()
+        mock_full_ws.messages.append({"text": json.dumps({"type": "flush_audio"})})
         try:
             run_coro(websocket_voice_endpoint(mock_full_ws))
         except WebSocketDisconnect:
             pass
         assert mock_full_ws.accepted is True
-        assert len(mock_full_ws.sent_messages) >= 2  # initial diagram_update, idle status, pong
+        assert len(mock_full_ws.sent_messages) >= 3  # initial diagram_update, idle status, pong, thinking/agent_reply
         print("[PASS] websocket_voice_endpoint connection, time/numpy stats, and message loop verified.", flush=True)
     finally:
         OllamaAgent.check_health = orig_check_health

@@ -398,13 +398,20 @@ async def websocket_voice_endpoint(websocket: WebSocket):
                     await broadcast_diagram()
                 elif msg_type in ("flush_audio", "end_of_speech"):
                     logger.info("Received explicit audio flush request from client.")
+                    # Immediately notify client that backend is thinking/transcribing
+                    await websocket.send_text(
+                        json.dumps({
+                            "type": "status",
+                            "state": "thinking",
+                            "status": "thinking",
+                        })
+                    )
                     flushed_audio = vad.flush()
-                    if flushed_audio is not None and len(flushed_audio) > 0:
+                    if flushed_audio is not None and len(flushed_audio) >= int(0.30 * 16000):
                         logger.info(
                             "Flushing %d buffered audio samples (%.2fs) for transcription.",
                             len(flushed_audio), len(flushed_audio) / 16000
                         )
-                        await websocket.send_text(json.dumps({"type": "status", "state": "thinking"}))
                         try:
                             transcribed_text = await asyncio.to_thread(
                                 shared_stt.transcribe, flushed_audio
@@ -414,20 +421,46 @@ async def websocket_voice_endpoint(websocket: WebSocket):
                             transcribed_text = ""
 
                         logger.info("STT transcript from flush: '%s'", transcribed_text)
-                        if transcribed_text:
+                        clean_transcribed = transcribed_text.strip() if transcribed_text else ""
+                        if clean_transcribed:
                             await websocket.send_text(
                                 json.dumps({
                                     "type": "transcript",
-                                    "text": transcribed_text,
+                                    "text": clean_transcribed,
                                     "is_final": True,
                                 })
                             )
-                            await process_utterance(transcribed_text)
+                            await process_utterance(clean_transcribed)
                         else:
-                            await websocket.send_text(json.dumps({"type": "status", "state": "idle"}))
+                            logger.info("Transcript was empty after audio flush.")
+                            await websocket.send_text(
+                                json.dumps({
+                                    "type": "agent_reply",
+                                    "text": "No speech detected. Try speaking closer to the mic.",
+                                })
+                            )
+                            await websocket.send_text(
+                                json.dumps({
+                                    "type": "status",
+                                    "state": "idle",
+                                    "status": "idle",
+                                })
+                            )
                     else:
-                        logger.debug("Flush called but buffer had no speech frames.")
-                        await websocket.send_text(json.dumps({"type": "status", "state": "idle"}))
+                        logger.info("Flush called but insufficient audio captured (<0.3s).")
+                        await websocket.send_text(
+                            json.dumps({
+                                "type": "agent_reply",
+                                "text": "No speech detected. Try speaking closer to the mic.",
+                            })
+                        )
+                        await websocket.send_text(
+                            json.dumps({
+                                "type": "status",
+                                "state": "idle",
+                                "status": "idle",
+                            })
+                        )
                 elif msg_type in ("text", "text_query", "prompt"):
                     user_text = payload.get("text") or payload.get("prompt") or ""
                     user_text = str(user_text).strip()

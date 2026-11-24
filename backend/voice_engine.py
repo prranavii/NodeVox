@@ -32,7 +32,7 @@ logging.basicConfig(level=logging.INFO)
 WHISPER_MODEL = os.getenv("WHISPER_MODEL", "distil-small.en")
 WHISPER_COMPUTE_TYPE = os.getenv("WHISPER_COMPUTE_TYPE", "int8")
 OLLAMA_HOST = os.getenv("OLLAMA_HOST") or os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
-OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen2.5:7b")
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen2.5:1.5b")
 VAD_SILENCE_THRESHOLD_SEC = float(os.getenv("VAD_SILENCE_THRESHOLD_SEC", "1.2"))
 KOKORO_VOICE = os.getenv("KOKORO_VOICE", "af_heart")
 SAMPLE_RATE = 16000
@@ -40,8 +40,8 @@ SAMPLE_RATE = 16000
 
 class VADBuffer:
     """
-    Buffers 16kHz mono PCM audio chunks, tracks voice activity, and emits
-    completed speech segments after a configurable pause threshold.
+    Buffers 16kHz mono PCM audio chunks, tracks voice activity, maintains
+    a rolling 15-second audio buffer, and extracts completed speech segments.
     """
 
     def __init__(self, silence_threshold_sec: float = VAD_SILENCE_THRESHOLD_SEC) -> None:
@@ -59,6 +59,10 @@ class VADBuffer:
         self._pre_buffer: List[np.ndarray] = []
         self._pre_buffer_max_frames = int(0.3 * self.sample_rate / self.chunk_size)  # ~300ms
         self._silence_start_time: Optional[float] = None
+
+        # Rolling buffer to hold up to the last 15 seconds of raw incoming frames
+        self._rolling_frames: List[np.ndarray] = []
+        self._max_rolling_frames = int(15.0 * self.sample_rate / self.chunk_size)  # ~468 frames (~15s)
 
     def _init_vad(self) -> None:
         try:
@@ -115,6 +119,11 @@ class VADBuffer:
             int16_samples = np.frombuffer(frame_bytes, dtype=np.int16)
             float32_samples = int16_samples.astype(np.float32) / 32768.0
 
+            # Maintain continuous rolling buffer of recent incoming audio (up to ~15s)
+            self._rolling_frames.append(float32_samples)
+            if len(self._rolling_frames) > self._max_rolling_frames:
+                self._rolling_frames.pop(0)
+
             has_voice = self._is_voice(float32_samples)
             now = time.time()
 
@@ -142,6 +151,7 @@ class VADBuffer:
                             )
                         self._is_speaking = False
                         self._speech_frames = []
+                        self._rolling_frames.clear()
                         self._silence_start_time = None
                 else:
                     self._pre_buffer.append(float32_samples)
@@ -152,47 +162,63 @@ class VADBuffer:
 
     def flush(self) -> Optional[np.ndarray]:
         """
-        Immediately extracts and drains all buffered speech without waiting for silence pause threshold.
-        Used when the user explicitly stops speaking or clicks 'Stop Mic'.
+        Unconditionally drains and returns recent buffered audio (up to the last 15s)
+        when user clicks 'Stop Mic' or sends 'flush_audio'.
+        Requires at least ~0.3s of captured audio.
         """
-        # Drain any leftover unsegmented bytes in raw PCM buffer
+        # Drain any leftover complete 512-sample frames in raw PCM buffer
         bytes_per_frame = self.chunk_size * 2
         while len(self._raw_pcm_buffer) >= bytes_per_frame:
             frame_bytes = self._raw_pcm_buffer[:bytes_per_frame]
             del self._raw_pcm_buffer[:bytes_per_frame]
             int16_samples = np.frombuffer(frame_bytes, dtype=np.int16)
             float32_samples = int16_samples.astype(np.float32) / 32768.0
+            self._rolling_frames.append(float32_samples)
+            if len(self._rolling_frames) > self._max_rolling_frames:
+                self._rolling_frames.pop(0)
             if self._is_speaking:
                 self._speech_frames.append(float32_samples)
-            elif self._is_voice(float32_samples):
-                self._is_speaking = True
-                self._speech_frames = list(self._pre_buffer)
-                self._speech_frames.append(float32_samples)
-            else:
-                self._pre_buffer.append(float32_samples)
-                if len(self._pre_buffer) > self._pre_buffer_max_frames:
-                    self._pre_buffer.pop(0)
+
+        # Drain any remaining partial frame (< 512 samples)
+        if len(self._raw_pcm_buffer) >= 2:
+            usable_bytes = len(self._raw_pcm_buffer) - (len(self._raw_pcm_buffer) % 2)
+            leftover_bytes = self._raw_pcm_buffer[:usable_bytes]
+            del self._raw_pcm_buffer[:usable_bytes]
+            int16_samples = np.frombuffer(leftover_bytes, dtype=np.int16)
+            if len(int16_samples) > 0:
+                float32_samples = int16_samples.astype(np.float32) / 32768.0
+                self._rolling_frames.append(float32_samples)
+                if len(self._rolling_frames) > self._max_rolling_frames:
+                    self._rolling_frames.pop(0)
+                if self._is_speaking:
+                    self._speech_frames.append(float32_samples)
 
         completed_utterance: Optional[np.ndarray] = None
-        frames = []
-        if self._is_speaking and self._speech_frames:
-            frames = self._speech_frames
-        elif self._pre_buffer:
-            frames = self._pre_buffer
+        min_samples = int(0.30 * self.sample_rate)  # at least ~0.3s
 
-        if frames:
-            min_frames = int(0.20 * self.sample_rate / self.chunk_size)
-            if len(frames) >= min_frames:
-                completed_utterance = np.concatenate(frames)
-                logger.info(
-                    "VAD flush extracted %d audio samples (%.2fs).",
-                    len(completed_utterance),
-                    len(completed_utterance) / self.sample_rate,
-                )
+        # Priority 1: Speech frames if VAD triggered actively
+        if self._speech_frames:
+            candidate = np.concatenate(self._speech_frames)
+            if len(candidate) >= min_samples:
+                completed_utterance = candidate
+
+        # Priority 2: Unconditional rolling buffer frames (e.g. if VAD didn't trip)
+        if completed_utterance is None and self._rolling_frames:
+            candidate = np.concatenate(self._rolling_frames)
+            if len(candidate) >= min_samples:
+                completed_utterance = candidate
+
+        if completed_utterance is not None:
+            logger.info(
+                "VAD flush extracted %d audio samples (%.2fs).",
+                len(completed_utterance),
+                len(completed_utterance) / self.sample_rate,
+            )
 
         self._raw_pcm_buffer.clear()
         self._is_speaking = False
         self._speech_frames.clear()
+        self._rolling_frames.clear()
         self._pre_buffer.clear()
         self._silence_start_time = None
         return completed_utterance
@@ -201,6 +227,7 @@ class VADBuffer:
         self._raw_pcm_buffer.clear()
         self._is_speaking = False
         self._speech_frames.clear()
+        self._rolling_frames.clear()
         self._pre_buffer.clear()
         self._silence_start_time = None
 

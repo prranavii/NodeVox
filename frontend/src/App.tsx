@@ -180,43 +180,71 @@ function DiagramCanvas() {
     setAgentState('idle');
   }, []);
 
-  // Stop microphone streaming and flush buffered speech to backend
-  const stopMicrophone = useCallback(() => {
-    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-      try {
-        wsRef.current.send(JSON.stringify({ type: 'flush_audio' }));
-      } catch (err) {
-        console.warn('Failed to send flush_audio over WebSocket:', err);
-      }
-    }
+  const thinkingTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-    if (processorRef.current) {
-      try {
-        processorRef.current.disconnect();
-      } catch {}
-      processorRef.current = null;
+  const clearThinkingTimeout = useCallback(() => {
+    if (thinkingTimeoutRef.current) {
+      clearTimeout(thinkingTimeoutRef.current);
+      thinkingTimeoutRef.current = null;
     }
-    if (audioInputRef.current) {
-      try {
-        audioInputRef.current.disconnect();
-      } catch {}
-      audioInputRef.current = null;
-    }
-    if (audioStreamRef.current) {
-      try {
-        audioStreamRef.current.getTracks().forEach((track) => track.stop());
-      } catch {}
-      audioStreamRef.current = null;
-    }
-    if (audioContextRef.current) {
-      try {
-        audioContextRef.current.close();
-      } catch {}
-      audioContextRef.current = null;
-    }
-    setIsMicActive(false);
-    setMicLevel(0);
   }, []);
+
+  // Stop microphone streaming and flush buffered speech to backend
+  const stopMicrophone = useCallback(
+    (shouldFlush: boolean = true) => {
+      // 1. Send flush_audio BEFORE stopping tracks or resetting state
+      if (shouldFlush && wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+        try {
+          wsRef.current.send(JSON.stringify({ type: 'flush_audio' }));
+          // Transition UI status badge to Thinking... while waiting for backend response
+          setAgentState('thinking');
+          clearThinkingTimeout();
+          thinkingTimeoutRef.current = setTimeout(() => {
+            setAgentState((curr) => {
+              if (curr === 'thinking') {
+                setAgentReply('Speech processing timed out. Try speaking again.');
+                return 'idle';
+              }
+              return curr;
+            });
+          }, 15000);
+        } catch (err) {
+          console.warn('Failed to send flush_audio over WebSocket:', err);
+        }
+      }
+
+      // 2. Cleanly stop audio nodes and media tracks
+      if (processorRef.current) {
+        try {
+          processorRef.current.disconnect();
+        } catch {}
+        processorRef.current = null;
+      }
+      if (audioInputRef.current) {
+        try {
+          audioInputRef.current.disconnect();
+        } catch {}
+        audioInputRef.current = null;
+      }
+      if (audioStreamRef.current) {
+        try {
+          audioStreamRef.current.getTracks().forEach((track) => track.stop());
+        } catch {}
+        audioStreamRef.current = null;
+      }
+      if (audioContextRef.current) {
+        try {
+          audioContextRef.current.close();
+        } catch {}
+        audioContextRef.current = null;
+      }
+
+      // 3. Mark mic as inactive and reset RMS level
+      setIsMicActive(false);
+      setMicLevel(0);
+    },
+    [clearThinkingTimeout]
+  );
 
   // Process and play incoming audio buffers sequentially (AudioContext with HTMLAudioElement fallback)
   const playNextAudio = useCallback(async () => {
@@ -380,27 +408,34 @@ function DiagramCanvas() {
         try {
           const data = JSON.parse(event.data);
           if (data.type === 'diagram_update') {
+            clearThinkingTimeout();
             updateDiagramFromData(data.diagram);
           } else if (data.type === 'status') {
-            if (data.state === 'thinking' || data.state === 'speaking') {
-              setAgentState(data.state);
+            const nextState = data.state || data.status;
+            if (nextState === 'thinking' || nextState === 'speaking') {
+              setAgentState(nextState);
             } else {
+              clearThinkingTimeout();
               setAgentState('idle');
             }
           } else if (data.type === 'transcript') {
+            clearThinkingTimeout();
             if (data.text) {
               setTranscript(data.text);
             }
           } else if (data.type === 'agent_reply') {
+            clearThinkingTimeout();
             if (data.text) {
               setAgentReply(data.text);
               setIsSubmitting(false);
             }
           } else if (data.type === 'audio') {
+            clearThinkingTimeout();
             if (data.data) {
               queueAudioForPlayback(data.data);
             }
           } else if (data.type === 'error') {
+            clearThinkingTimeout();
             setAgentState('idle');
             setIsSubmitting(false);
             if (data.message) {
@@ -414,11 +449,12 @@ function DiagramCanvas() {
 
       ws.onclose = () => {
         if (isCleanedUp) return;
+        clearThinkingTimeout();
         setWsStatus('disconnected');
         setAgentState('idle');
         setIsSubmitting(false);
         stopAudioPlayback();
-        stopMicrophone();
+        stopMicrophone(false);
         setWsNotice(`Backend unreachable at ${WS_BACKEND_URL}. Reconnecting in 3s (HTTP prompt fallback available).`);
         if (reconnectTimeout) {
           clearTimeout(reconnectTimeout);
@@ -435,6 +471,7 @@ function DiagramCanvas() {
 
     return () => {
       isCleanedUp = true;
+      clearThinkingTimeout();
       if (reconnectTimeout) {
         clearTimeout(reconnectTimeout);
       }
@@ -442,10 +479,11 @@ function DiagramCanvas() {
         wsRef.current.close();
       }
     };
-  }, [queueAudioForPlayback, stopAudioPlayback, stopMicrophone, updateDiagramFromData]);
+  }, [clearThinkingTimeout, queueAudioForPlayback, stopAudioPlayback, stopMicrophone, updateDiagramFromData]);
 
   // Start microphone streaming (16kHz mono 16-bit PCM with linear interpolation downsampling)
   const startMicrophone = async () => {
+    clearThinkingTimeout();
     stopAudioPlayback();
     setMicError(null);
 
