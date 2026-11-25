@@ -846,8 +846,15 @@ function DiagramCanvas() {
       const layouted = getLayoutedElements(rawNodes, rawEdges, { direction: 'LR' });
       setNodes([...layouted.nodes]);
       setEdges([...layouted.edges]);
+      setCanvases((prev) =>
+        prev.map((c) =>
+          c.id === activeCanvasIdRef.current
+            ? { ...c, nodes: layouted.nodes, edges: layouted.edges, updatedAt: Date.now() }
+            : c
+        )
+      );
       setTimeout(() => {
-        fitView({ padding: 0.25, duration: 400 });
+        fitView({ padding: 0.25, duration: 300 });
       }, 50);
     },
     [fitView, setNodes, setEdges]
@@ -1288,6 +1295,40 @@ function DiagramCanvas() {
             setTranscript(textClean);
           } else if (data.type === 'agent_reply') {
             clearThinkingTimeout();
+            if (data.diagram) {
+              if (data.canvas_id && data.canvas_id !== activeCanvasIdRef.current) {
+                // Update background canvas in memory
+                setCanvases((prev) =>
+                  prev.map((c) =>
+                    c.id === data.canvas_id
+                      ? {
+                          ...c,
+                          nodes: (data.diagram?.nodes || []).map((n: any) => ({
+                            id: n.id,
+                            type: 'default',
+                            data: {
+                              label: n.data?.label || n.id,
+                              category: n.data?.category || 'service',
+                              metadata: n.data?.metadata || {},
+                            },
+                            position: { x: 0, y: 0 },
+                          })),
+                          edges: (data.diagram?.edges || []).map((e: any) => ({
+                            id: e.id,
+                            source: e.source,
+                            target: e.target,
+                            label: e.label || '',
+                            animated: true,
+                          })),
+                          updatedAt: Date.now(),
+                        }
+                      : c
+                  )
+                );
+              } else {
+                updateDiagramFromData(data.diagram);
+              }
+            }
             const turnModality: 'voice' | 'text' =
               data.input_mode === 'voice' || data.input_mode === 'text'
                 ? data.input_mode

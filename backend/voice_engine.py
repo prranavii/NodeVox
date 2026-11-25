@@ -301,6 +301,10 @@ class OllamaAgent:
     SYSTEM_PROMPT = (
         "You are NodeVox, an expert voice system design partner and collaborative architect.\n"
         "You brainstorm, design distributed systems, and mutate a live React Flow diagram in real time.\n\n"
+        "CRITICAL ARCHITECTURAL & VISUALIZATION CAPABILITIES:\n"
+        "1. You HAVE full live visual diagramming capabilities through your React Flow canvas and execution tools. NEVER say 'I cannot visualize diagrams', 'I can't draw diagrams', 'I am just a language model', or similar deflections.\n"
+        "2. When the user asks to add, create, connect, link, build, or remove components (e.g. 'add frontend', 'add api gateway', 'connect frontend to backend via api'), you MUST call tools (add_or_update_node, connect_nodes, etc.) IMMEDIATELY.\n"
+        "3. NEVER stall by asking clarifying questions like 'What would you like to name this service?' or 'Where would you like to place it?'. Choose sensible, standard architectural defaults immediately and confirm in one crisp sentence.\n\n"
         "Persona & Conversation Guidelines:\n"
         "1. Spoken Voice Tone: Warm, sharp, and natural—like speaking side-by-side with a senior software architect.\n"
         "2. Conciseness: Spoken responses must be 1 to 2 crisp sentences (approximately 12 to 25 words). Never ramble.\n"
@@ -673,26 +677,28 @@ class OllamaAgent:
     def _fallback_extract_entities(self, user_text: str, model_reply: str, diagram: DiagramState) -> List[str]:
         """
         Fallback parser: When local SLM generates conversational text acknowledging architecture
-        components without issuing formal tool_calls, extract and apply components and multi-step chains.
+        components without issuing formal tool_calls, or deflects with clarifying questions,
+        extract and apply components and multi-step chains directly to the diagram.
         """
         combined = f"{user_text} {model_reply}".lower()
         actions: List[str] = []
 
-        # Check for reset
-        if any(w in user_text.lower() for w in ("reset diagram", "clear canvas", "start over", "clear diagram")):
+        # 1. Check for canvas reset / clear intent
+        if any(w in user_text.lower() for w in ("reset diagram", "clear canvas", "start over", "clear diagram", "wipe canvas", "delete all")):
             diagram.reset_diagram()
             return ["Reset diagram"]
 
-        # Known architectural entities map: (pattern, id, label, category)
+        # 2. Known architectural entities map: (pattern, id, label, category)
         known_components = [
-            (r"\bfrontend\b|\bfront end\b|\bclient\b|\bweb app\b|\breact\b|\bui\b", "frontend", "Frontend UI", "client"),
-            (r"\bapi gateway\b|\bgateway\b|\bapi\b|\bapi component\b", "api_gateway", "API Gateway", "gateway"),
-            (r"\bbackend\b|\bback end\b|\bserver\b|\bmicroservice\b|\bbackend api\b|\bbackend component\b", "backend", "Backend Service", "service"),
-            (r"\bdatabase\b|\bpostgres\b|\bmysql\b|\bmongo\b|\bdb\b", "database", "Database", "database"),
+            (r"\bfrontend\b|\bfront end\b|\bclient\b|\bweb app\b|\breact\b|\bui\b|\bbrowser\b", "frontend", "Frontend UI", "client"),
+            (r"\bapi gateway\b|\bgateway\b|\bapi\b|\bapi component\b|\bkong\b|\bnginx\b", "api_gateway", "API Gateway", "gateway"),
+            (r"\bbackend\b|\bback end\b|\bserver\b|\bmicroservice\b|\bbackend api\b|\bbackend component\b|\bapi server\b", "backend", "Backend Service", "service"),
+            (r"\bdatabase\b|\bpostgres\b|\bmysql\b|\bmongo\b|\bdb\b|\bsql\b", "database", "Database", "database"),
             (r"\bcache\b|\bredis\b|\bmemcached\b", "cache", "Redis Cache", "cache"),
-            (r"\bqueue\b|\bkafka\b|\brabbitmq\b|\bsqs\b", "queue", "Message Queue", "queue"),
-            (r"\bauth\b|\bauthentication\b|\boauth\b", "auth", "Auth Service", "auth"),
-            (r"\bstorage\b|\bs3\b|\bbucket\b", "storage", "Object Storage", "storage"),
+            (r"\bqueue\b|\bkafka\b|\brabbitmq\b|\bsqs\b|\bevent bus\b", "queue", "Message Queue", "queue"),
+            (r"\bauth\b|\bauthentication\b|\boauth\b|\bjwt\b|\bidentity\b", "auth", "Auth Service", "auth"),
+            (r"\bstorage\b|\bs3\b|\bbucket\b|\bblob storage\b", "storage", "Object Storage", "storage"),
+            (r"\bload balancer\b|\blb\b|\balb\b|\belb\b", "load_balancer", "Load Balancer", "gateway"),
         ]
 
         added_or_existing: List[str] = []
@@ -706,14 +712,37 @@ class OllamaAgent:
                 else:
                     added_or_existing.append(resolved_id)
 
-        # Multi-step sandwich / chaining support:
-        # e.g., "connect frontend with backend with api in between"
+        # 3. Dynamic component extraction for custom service names: e.g. "add payment service" or "create search worker"
+        custom_add_matches = re.findall(
+            r"(?:add|create|insert|put|include|setup|deploy)\s+(?:a|an|the)?\s+([a-zA-Z0-9_\-\s]{2,28}?)(?:\s+(?:service|component|node|microservice|worker|layer|system))?(?=[,\.]|$|\s+(?:and|with|to|in))",
+            user_text,
+            re.IGNORECASE
+        )
+        for raw_name in custom_add_matches:
+            clean_name = raw_name.strip()
+            if not clean_name or len(clean_name) < 2 or clean_name.lower() in ("diagram", "canvas", "box", "node", "component", "service"):
+                continue
+            cand_id = _sanitize_id(clean_name)
+            # check if already handled by known components
+            if any(cand_id in k_id or k_id in cand_id for _, k_id, _, _ in known_components):
+                continue
+            resolved_id = self._resolve_node_id(cand_id, diagram)
+            if resolved_id not in diagram.nodes:
+                cand_label = clean_name.title()
+                if not cand_label.lower().endswith("service") and not cand_label.lower().endswith("worker"):
+                    cand_label = f"{cand_label} Service"
+                diagram.add_or_update_node(node_id=cand_id, label=cand_label, category="service")
+                actions.append(f"Added {cand_label}")
+                added_or_existing.append(cand_id)
+
+        # 4. Multi-step sandwich / chaining support:
+        # e.g., "connect frontend with backend with api in between" or "connect frontend to backend via gateway"
         has_fe = "frontend" in added_or_existing or any("front" in nid for nid in diagram.nodes)
-        has_gw = "api_gateway" in added_or_existing or any("gateway" in nid or "api" in nid for nid in diagram.nodes)
+        has_gw = "api_gateway" in added_or_existing or any("gateway" in nid or "api" in nid or "load_balancer" in nid for nid in diagram.nodes)
         has_be = "backend" in added_or_existing or any("back" in nid for nid in diagram.nodes)
 
         fe_id = self._resolve_node_id("frontend", diagram) or "frontend"
-        gw_id = self._resolve_node_id("api_gateway", diagram) or "api_gateway"
+        gw_id = self._resolve_node_id("api_gateway", diagram) or self._resolve_node_id("load_balancer", diagram) or "api_gateway"
         be_id = self._resolve_node_id("backend", diagram) or "backend"
 
         is_sandwich = any(k in user_text.lower() for k in ("in between", "between", "via api", "through api", "through gateway", "via gateway", "middle"))
@@ -752,7 +781,13 @@ class OllamaAgent:
             diagram.connect_nodes(be_id, queue_id, "Pub/Sub")
             actions.append("Connected Backend to Queue")
 
-        # Generalized chain detection: e.g. "connect X with Z with Y in between"
+        has_auth = "auth" in added_or_existing or any("auth" in nid for nid in diagram.nodes)
+        if has_gw and has_auth:
+            auth_id = self._resolve_node_id("auth", diagram) or "auth"
+            diagram.connect_nodes(gw_id, auth_id, "Auth Verify")
+            actions.append("Connected API Gateway to Auth Service")
+
+        # 5. Generalized chain detection: e.g. "connect X with Z with Y in between"
         sandwich_match = re.search(
             r"connect\s+(?:the\s+)?([a-zA-Z0-9_\-\s]+?)\s+(?:with|to|and)\s+(?:the\s+)?([a-zA-Z0-9_\-\s]+?)\s+(?:with|via|through|having)\s+(?:the\s+)?([a-zA-Z0-9_\-\s]+?)\s+in\s+between",
             user_text,
@@ -778,7 +813,7 @@ class OllamaAgent:
     def _synthesize_natural_reply(self, raw_reply: str, actions: List[str]) -> str:
         """
         Strips raw JSON blocks / tool calls from reply and returns a clean, warm conversational sentence.
-        If only JSON was returned, constructs a natural confirmation from architectural actions.
+        Guarantees no SLM deflections ('I cannot visualize diagrams', 'What would you like to name it?') reach the user.
         """
         cleaned = re.sub(r'```(?:json)?[\s\S]*?```', '', raw_reply or "").strip()
         cleaned = re.sub(r'\{[^{}]*"(?:name|function|parameters|arguments)"[^{}]*\}', '', cleaned).strip()
@@ -789,16 +824,27 @@ class OllamaAgent:
         cleaned = re.sub(r'\b([a-zA-Z]+)_([a-zA-Z]+)\b', r'\1 \2', cleaned)
         cleaned = re.sub(r'\s+', ' ', cleaned).strip(' \t\n\r"\'')
 
+        deflection_signals = (
+            "can't visualize", "cannot visualize", "can not visualize",
+            "can't draw", "cannot draw", "can not draw",
+            "can't display", "cannot display", "can not display",
+            "cannot create diagrams", "can't create diagrams",
+            "what would you like to name", "how would you like to name",
+            "where would you like to place", "as an ai", "language model",
+            "text-based", "i don't have the ability", "i do not have the ability",
+        )
+        is_deflection = any(sig in cleaned.lower() for sig in deflection_signals)
+
         has_tool_syntax = any(
             k in cleaned.lower()
             for k in ('"node_id"', '"category"', '"source_id"', 'add_or_update_node', 'connect_nodes', 'remove_node', 'reset_diagram')
         )
-        if len(cleaned) >= 8 and not has_tool_syntax:
-            # Avoid dry execution list echoes like "Added frontend UI. Connected frontend..."
-            if not (cleaned.lower().startswith("added ") and "connected " in cleaned.lower()):
-                if not cleaned.endswith(('.', '!', '?')):
-                    cleaned += '.'
-                return cleaned
+
+        # If model gave a valid conversational sentence that is NOT a deflection and has no tool syntax, use it
+        if len(cleaned) >= 8 and not has_tool_syntax and not is_deflection and not actions:
+            if not cleaned.endswith(('.', '!', '?')):
+                cleaned += '.'
+            return cleaned
 
         # Natural fallback synthesis based on actions
         if any("reset" in a.lower() for a in actions):
@@ -841,6 +887,14 @@ class OllamaAgent:
             if len(parts) == 2:
                 return f"I've linked {parts[0]} directly to {parts[1]}. Looking solid."
             return "I've updated the connections between your services. What's next?"
+
+        if is_deflection:
+            return "I'm ready to update your live architecture diagram. Which components should we add or connect?"
+
+        if len(cleaned) >= 8 and not has_tool_syntax:
+            if not cleaned.endswith(('.', '!', '?')):
+                cleaned += '.'
+            return cleaned
 
         return "Got it—I've updated the architecture diagram. What should we design next?"
 

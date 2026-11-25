@@ -57,15 +57,32 @@ export function getLayoutedElements(
 
   const isHorizontal = opts.direction === 'LR';
 
-  const layoutedNodes: Node[] = nodes.map((node) => {
+  const layoutedNodes: Node[] = nodes.map((node, idx) => {
     const nodeWithPosition = dagreGraph.node(node.id);
+    const hasValidCoords =
+      nodeWithPosition &&
+      typeof nodeWithPosition.x === 'number' &&
+      Number.isFinite(nodeWithPosition.x) &&
+      typeof nodeWithPosition.y === 'number' &&
+      Number.isFinite(nodeWithPosition.y);
+
+    const fallbackX = isHorizontal ? 60 + idx * ((opts.nodeWidth || 230) + (opts.nodeSep || 60)) : 60;
+    const fallbackY = isHorizontal ? 80 : 60 + idx * ((opts.nodeHeight || 92) + (opts.rankSep || 90));
+
+    const x = hasValidCoords
+      ? nodeWithPosition.x - (opts.nodeWidth! / 2)
+      : fallbackX;
+    const y = hasValidCoords
+      ? nodeWithPosition.y - (opts.nodeHeight! / 2)
+      : fallbackY;
+
     return {
       ...node,
       targetPosition: isHorizontal ? Position.Left : Position.Top,
       sourcePosition: isHorizontal ? Position.Right : Position.Bottom,
       position: {
-        x: nodeWithPosition.x - (opts.nodeWidth! / 2),
-        y: nodeWithPosition.y - (opts.nodeHeight! / 2),
+        x: Number.isFinite(x) ? x : 60 + idx * 260,
+        y: Number.isFinite(y) ? y : 80,
       },
     };
   });

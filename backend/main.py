@@ -293,6 +293,10 @@ async def prompt_endpoint(
         agent_reply = f"I had trouble processing that request with the local language model: {hint}"
 
     await broadcast_diagram_to_user(clean_uid, diagram.to_dict(), canvas_id=clean_cid)
+    logger.info(
+        "HTTP prompt processed for [user: %s, canvas: %s]. Resulting graph: %d nodes, %d edges",
+        clean_uid, clean_cid, len(diagram.nodes), len(diagram.edges)
+    )
 
     b64_audio = None
     if input_mode == "voice":
@@ -494,7 +498,12 @@ async def websocket_voice_endpoint(websocket: WebSocket, user_id: Optional[str] 
             c_diag.load_from_dict(user_isolated_diagram.to_dict())
             await broadcast_diagram()
 
-            # 3. Send text reply with explicit input_mode indicator
+            logger.info(
+                "Utterance turn processed for [user: %s, canvas: %s, mode: %s]. Resulting graph: %d nodes, %d edges",
+                session_user_id, session_canvas_id, input_mode, len(c_diag.nodes), len(c_diag.edges)
+            )
+
+            # 3. Send text reply with explicit input_mode indicator and fresh diagram payload
             await websocket.send_text(
                 json.dumps({
                     "type": "agent_reply",
@@ -502,6 +511,7 @@ async def websocket_voice_endpoint(websocket: WebSocket, user_id: Optional[str] 
                     "canvas_id": session_canvas_id,
                     "text": agent_reply,
                     "input_mode": input_mode,
+                    "diagram": c_diag.to_dict(),
                 })
             )
 
