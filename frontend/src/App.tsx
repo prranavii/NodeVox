@@ -422,6 +422,23 @@ function DiagramCanvas() {
   const [copied, setCopied] = useState<boolean>(false);
   const [synthesizingMsgId, setSynthesizingMsgId] = useState<string | null>(null);
   const [speakingMsgId, setSpeakingMsgId] = useState<string | null>(null);
+  const [isCanvasMenuOpen, setIsCanvasMenuOpen] = useState<boolean>(false);
+  const canvasMenuRef = useRef<HTMLDivElement | null>(null);
+
+  // Close canvas actions dropdown when clicking outside
+  useEffect(() => {
+    const handleOutsideClick = (e: MouseEvent) => {
+      if (canvasMenuRef.current && !canvasMenuRef.current.contains(e.target as HTMLElement)) {
+        setIsCanvasMenuOpen(false);
+      }
+    };
+    if (isCanvasMenuOpen) {
+      document.addEventListener('mousedown', handleOutsideClick);
+    }
+    return () => {
+      document.removeEventListener('mousedown', handleOutsideClick);
+    };
+  }, [isCanvasMenuOpen]);
 
   // View mode switcher: 'landing' (overview & local setup) or 'studio' (live canvas workspace)
   const [viewMode, setViewMode] = useState<'landing' | 'studio'>(() => {
@@ -1750,7 +1767,8 @@ function DiagramCanvas() {
     <div className="nodevox-app studio-shell">
       {/* Header Bar */}
       <header className="nodevox-header">
-        <div className="brand-section">
+        {/* Left Zone: Logo & Overview/Studio Mode Switcher */}
+        <div className="header-zone-left">
           <div
             className="logo-badge"
             onClick={() => {
@@ -1760,7 +1778,7 @@ function DiagramCanvas() {
             style={{ cursor: 'pointer' }}
             title="Return to Overview & Download"
           >
-            <Sparkles size={18} color="#ffffff" />
+            <Sparkles size={17} color="#ffffff" />
           </div>
           <span
             className="brand-title"
@@ -1773,7 +1791,6 @@ function DiagramCanvas() {
           >
             NodeVox
           </span>
-          <span className="brand-tag">100% Local</span>
 
           {/* Mode Switcher Tabs */}
           <div className="view-mode-tabs">
@@ -1800,19 +1817,53 @@ function DiagramCanvas() {
               Studio
             </button>
           </div>
-
-          {/* Active Canvas Badge */}
-          <div className="active-canvas-badge" title={`Active Canvas: ${activeCanvas.title}`}>
-            <FileText size={13} />
-            <span className="active-canvas-badge-name">{activeCanvas.title}</span>
-          </div>
         </div>
 
-        {/* Status Hub */}
-        <div className="header-status-hub">
-          <div className={`status-pill ${displayState.class}`}>
+        {/* Center Zone: Active Canvas Title & Single Compact Status Pill */}
+        <div className="header-zone-center">
+          <div className="active-canvas-badge" title={`Active Canvas: ${activeCanvas.title}`}>
+            <FileText size={13} className="active-canvas-icon" />
+            <span className="active-canvas-badge-name">{activeCanvas.title}</span>
+          </div>
+
+          <div
+            className={`status-pill ${
+              wsStatus === 'disconnected'
+                ? 'ws-disconnected'
+                : displayState.class === 'thinking' || displayState.class === 'speaking' || displayState.class === 'listening'
+                ? displayState.class
+                : wsStatus === 'connecting'
+                ? 'ws-connecting'
+                : 'ws-connected'
+            }`}
+            title={
+              wsStatus === 'disconnected'
+                ? `Offline: Backend unreachable (${activeUser.id})`
+                : micError
+                ? `Mic Issue: ${micError}`
+                : wsStatus === 'connecting'
+                ? 'Connecting to backend...'
+                : isMicActive
+                ? `Listening (${displayState.label}) - Mic RMS: ${micLevel}%`
+                : `Connected (${activeUser.id}) - Ready`
+            }
+          >
             <span className="pulsing-dot" />
-            <span>{displayState.label}</span>
+            <span>
+              {wsStatus === 'disconnected'
+                ? 'Offline'
+                : micError
+                ? 'Mic Issue'
+                : wsStatus === 'connecting'
+                ? 'Connecting...'
+                : displayState.class === 'listening'
+                ? 'Listening'
+                : displayState.class === 'thinking'
+                ? 'Thinking...'
+                : displayState.class === 'speaking'
+                ? 'Speaking...'
+                : 'Connected'}
+            </span>
             {isMicActive && (
               <span className="mic-meter-wrapper" title={`Mic RMS Level: ${micLevel}%`}>
                 <span className="mic-meter-bar" style={{ height: `${Math.max(15, Math.min(100, micLevel * 0.7))}%` }} />
@@ -1821,80 +1872,76 @@ function DiagramCanvas() {
               </span>
             )}
           </div>
-
-          {micError && (
-            <div
-              className="status-pill error"
-              title={micError}
-            >
-              ⚠ Mic Issue
-            </div>
-          )}
-
-          <div
-            className={`status-pill ws-${wsStatus}`}
-            title={
-              wsStatus === 'connected'
-                ? `Connected to WebSocket (${activeUser.id})`
-                : wsStatus === 'connecting'
-                ? `Connecting to WebSocket...`
-                : `Disconnected from WebSocket (Auto-reconnecting)`
-            }
-          >
-            ● {wsStatus === 'connected' ? 'Connected' : wsStatus === 'connecting' ? 'Connecting...' : 'Disconnected'}
-          </div>
         </div>
 
-        {/* Action Controls */}
-        <div className="header-actions">
+        {/* Right Zone: Re-layout + Canvas Actions Dropdown + User Profile */}
+        <div className="header-zone-right">
           <button
-            onClick={toggleMic}
-            className={`action-btn mic-btn ${isMicActive ? 'active' : ''}`}
-            title={isMicActive ? 'Stop Microphone Capture' : 'Start Microphone Voice Capture'}
+            onClick={() => applyLayout(nodes, edges)}
+            className="action-btn relayout-btn"
+            title="Re-arrange diagram layout with Dagre algorithm"
           >
-            {isMicActive ? <Mic size={16} /> : <MicOff size={16} />}
-            <span>{isMicActive ? 'Stop Mic' : 'Start Mic'}</span>
-          </button>
-
-          <button onClick={() => applyLayout(nodes, edges)} className="action-btn" title="Re-arrange diagram layout">
             <Layers size={14} />
             <span>Re-layout</span>
           </button>
 
-          <button onClick={handleCopyJson} className="action-btn" title="Copy diagram JSON">
-            {copied ? <Check size={14} color="#34d399" /> : <Copy size={14} />}
-            <span>{copied ? 'Copied' : 'Copy'}</span>
-          </button>
+          {/* Canvas Utilities Dropdown */}
+          <div className="canvas-menu-wrapper" ref={canvasMenuRef}>
+            <button
+              type="button"
+              onClick={() => setIsCanvasMenuOpen((prev) => !prev)}
+              className={`action-btn canvas-dropdown-btn ${isCanvasMenuOpen ? 'active' : ''}`}
+              title="Canvas options (Copy JSON, Export file, Clear)"
+            >
+              <span>Canvas</span>
+              <ChevronDown size={13} className={`dropdown-chevron ${isCanvasMenuOpen ? 'open' : ''}`} />
+            </button>
 
-          <button onClick={handleExportJson} className="action-btn" title="Export diagram JSON file">
-            <Download size={14} />
-            <span>Export</span>
-          </button>
+            {isCanvasMenuOpen && (
+              <div className="canvas-dropdown-menu">
+                <button
+                  type="button"
+                  onClick={() => {
+                    handleCopyJson();
+                    setIsCanvasMenuOpen(false);
+                  }}
+                  className="canvas-menu-item"
+                  title="Copy diagram JSON to clipboard"
+                >
+                  {copied ? <Check size={14} color="#10B981" /> : <Copy size={14} />}
+                  <span>{copied ? 'Copied JSON!' : 'Copy JSON'}</span>
+                </button>
 
-          <button onClick={handleResetDiagram} className="action-btn danger" title="Clear entire diagram">
-            <Trash2 size={14} />
-            <span>Clear</span>
-          </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    handleExportJson();
+                    setIsCanvasMenuOpen(false);
+                  }}
+                  className="canvas-menu-item"
+                  title="Export architecture JSON file"
+                >
+                  <Download size={14} />
+                  <span>Export Diagram</span>
+                </button>
 
-          <button
-            onClick={() => setIsFilesOpen(!isFilesOpen)}
-            className={`action-btn canvases-toggle-btn ${isFilesOpen ? 'active' : ''}`}
-            title={isFilesOpen ? 'Collapse Canvases Sidebar' : 'Open Canvases Sidebar'}
-          >
-            <FolderGit2 size={14} />
-            <span>Canvases</span>
-            <span className="action-pill-count">{canvases.length}</span>
-          </button>
+                <div className="canvas-menu-divider" />
 
-          <button
-            onClick={() => setIsChatOpen(!isChatOpen)}
-            className={`action-btn chat-toggle-btn ${isChatOpen ? 'active' : ''}`}
-            title={isChatOpen ? 'Collapse Chat Sidebar' : 'Open Chat Sidebar'}
-          >
-            <MessageSquare size={14} />
-            <span>Chat</span>
-            {messages.length > 1 && <span className="action-pill-count">{messages.length}</span>}
-          </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    handleResetDiagram();
+                    setIsCanvasMenuOpen(false);
+                  }}
+                  className="canvas-menu-item danger"
+                  title="Clear entire diagram canvas"
+                >
+                  <Trash2 size={14} />
+                  <span>Clear Canvas</span>
+                </button>
+              </div>
+            )}
+          </div>
 
           {/* User Profile / Account Switcher Button */}
           <button

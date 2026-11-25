@@ -61,11 +61,42 @@ html, body {
   align-items: center;
   justify-content: space-between;
   padding: 0 20px;
+  gap: 16px;
   border-bottom: 1px solid #E5E7EB;
-  background: rgba(255, 255, 255, 0.94);
+  background: rgba(255, 255, 255, 0.96);
   -webkit-backdrop-filter: blur(12px);
   backdrop-filter: blur(12px);
   z-index: 20;
+  box-sizing: border-box;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+/* 3-Zone Header Layout */
+.header-zone-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.header-zone-center {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: 1;
+  justify-content: center;
+  min-width: 0;
+  white-space: nowrap;
+}
+
+.header-zone-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .brand-section {
@@ -117,9 +148,15 @@ html, body {
   color: #111315;
   font-size: 0.76rem;
   font-weight: 500;
-  max-width: 180px;
-  margin-left: 6px;
+  max-width: 220px;
   box-shadow: 0 1px 3px rgba(17, 19, 21, 0.04);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.active-canvas-icon {
+  flex-shrink: 0;
+  color: #64748B;
 }
 
 .active-canvas-badge-name {
@@ -147,6 +184,8 @@ html, body {
   border: 1px solid #E5E7EB;
   color: #525866;
   transition: all 0.25s ease;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .status-pill.listening {
@@ -270,6 +309,8 @@ html, body {
   color: #111315;
   transition: all 0.2s ease;
   box-shadow: 0 1px 2px rgba(17, 19, 21, 0.04);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .action-btn:disabled {
@@ -282,6 +323,82 @@ html, body {
   background: #F8FAFC;
   border-color: #D1D5DB;
   color: #111315;
+}
+
+/* Canvas Dropdown Menu */
+.canvas-menu-wrapper {
+  position: relative;
+  display: inline-flex;
+}
+
+.canvas-dropdown-btn {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.dropdown-chevron {
+  transition: transform 0.2s ease;
+  color: #64748B;
+}
+
+.dropdown-chevron.open {
+  transform: rotate(180deg);
+}
+
+.canvas-dropdown-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  min-width: 170px;
+  background: #FFFFFF;
+  border: 1px solid #E2E8F0;
+  border-radius: 10px;
+  box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.1), 0 8px 10px -6px rgba(0, 0, 0, 0.05);
+  padding: 5px;
+  z-index: 100;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  animation: fadeIn 0.12s ease-out;
+}
+
+.canvas-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: none;
+  background: transparent;
+  color: #334155;
+  font-size: 0.78rem;
+  font-weight: 500;
+  cursor: pointer;
+  text-align: left;
+  transition: all 0.15s ease;
+  white-space: nowrap;
+}
+
+.canvas-menu-item:hover {
+  background: #F1F5F9;
+  color: #0F172A;
+}
+
+.canvas-menu-item.danger {
+  color: #DC2626;
+}
+
+.canvas-menu-item.danger:hover {
+  background: #FEF2F2;
+  color: #B91C1C;
+}
+
+.canvas-menu-divider {
+  height: 1px;
+  background: #F1F5F9;
+  margin: 4px 0;
 }
 
 .action-btn.danger {
@@ -2875,6 +2992,9 @@ html, body {
   cursor: pointer;
   transition: all 0.2s ease;
   color: #111315;
+  white-space: nowrap;
+  flex-shrink: 0;
+  max-width: 190px;
 }
 
 .user-profile-btn:hover {
@@ -2902,13 +3022,15 @@ html, body {
   align-items: center;
   gap: 6px;
   line-height: 1.2;
+  min-width: 0;
+  overflow: hidden;
 }
 
 .user-profile-name {
   font-size: 0.8rem;
   font-weight: 600;
   color: #111315;
-  max-width: 110px;
+  max-width: 90px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
