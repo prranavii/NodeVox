@@ -854,7 +854,7 @@ function DiagramCanvas() {
         )
       );
       setTimeout(() => {
-        fitView({ padding: 0.25, duration: 300 });
+        fitView({ padding: 0.25, duration: 250 });
       }, 50);
     },
     [fitView, setNodes, setEdges]
@@ -916,8 +916,7 @@ function DiagramCanvas() {
       activeCanvasIdRef.current = userData.activeId;
 
       const activeC = userData.canvases.find((c) => c.id === userData.activeId) || userData.canvases[0];
-      setNodes(activeC.nodes || []);
-      setEdges(activeC.edges || []);
+      applyLayout(activeC.nodes || [], activeC.edges || []);
       setMessages(activeC.messages && activeC.messages.length > 0 ? activeC.messages : INITIAL_MESSAGES);
       setTranscript('');
       setPartialTranscript('');
@@ -953,7 +952,7 @@ function DiagramCanvas() {
       }
 
       setTimeout(() => {
-        fitView({ padding: 0.25, duration: 300 });
+        fitView({ padding: 0.25, duration: 250 });
       }, 50);
     },
     [fitView, isMicActive, stopAudioPlayback, stopMicrophone]
@@ -1006,8 +1005,7 @@ function DiagramCanvas() {
 
       setActiveCanvasId(canvasId);
       activeCanvasIdRef.current = canvasId;
-      setNodes(target.nodes || []);
-      setEdges(target.edges || []);
+      applyLayout(target.nodes || [], target.edges || []);
       setMessages(target.messages && target.messages.length > 0 ? target.messages : INITIAL_MESSAGES);
       setTranscript('');
       setPartialTranscript('');
@@ -1056,7 +1054,7 @@ function DiagramCanvas() {
       }).catch(() => {});
 
       setTimeout(() => {
-        fitView({ padding: 0.25, duration: 300 });
+        fitView({ padding: 0.25, duration: 250 });
       }, 50);
     },
     [canvases, fitView, isMicActive, stopAudioPlayback, stopMicrophone]
