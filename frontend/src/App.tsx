@@ -49,6 +49,11 @@ import {
   Edit2,
   FileText,
   X,
+  LogOut,
+  UserCheck,
+  UserPlus,
+  Shield,
+  ChevronDown,
 } from 'lucide-react';
 
 import { getLayoutedElements } from './layout';
@@ -111,18 +116,25 @@ const ArchitectureNodeComponent: React.FC<{ data: ArchitectureNodeData; id: stri
   );
 };
 
-const getWsBackendUrl = (): string => {
+export const getWsBackendUrl = (userId?: string): string => {
   const meta = import.meta as unknown as { env?: { VITE_WS_URL?: string } };
+  let base = '';
   if (meta.env?.VITE_WS_URL) {
-    return meta.env.VITE_WS_URL;
+    base = meta.env.VITE_WS_URL;
+  } else {
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const rawHost = window.location.hostname && window.location.hostname !== '' ? window.location.hostname : '127.0.0.1';
+    const hostname = rawHost === 'localhost' ? '127.0.0.1' : rawHost;
+    base = `${protocol}//${hostname}:8000/ws/voice`;
   }
-  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const rawHost = window.location.hostname && window.location.hostname !== '' ? window.location.hostname : '127.0.0.1';
-  const hostname = rawHost === 'localhost' ? '127.0.0.1' : rawHost;
-  return `${protocol}//${hostname}:8000/ws/voice`;
+  if (userId) {
+    const sep = base.includes('?') ? '&' : '?';
+    return `${base}${sep}user_id=${encodeURIComponent(userId)}`;
+  }
+  return base;
 };
 
-const getHttpBackendUrl = (): string => {
+export const getHttpBackendUrl = (): string => {
   const meta = import.meta as unknown as { env?: { VITE_API_URL?: string; VITE_WS_URL?: string } };
   if (meta.env?.VITE_API_URL) {
     return meta.env.VITE_API_URL.replace(/\/+$/, '');
@@ -142,8 +154,72 @@ const getHttpBackendUrl = (): string => {
   return `${protocol}//${hostname}:8000`;
 };
 
-const WS_BACKEND_URL = getWsBackendUrl();
-const HTTP_BACKEND_URL = getHttpBackendUrl();
+export const HTTP_BACKEND_URL = getHttpBackendUrl();
+
+export interface UserProfile {
+  id: string;
+  name: string;
+  email?: string;
+  isGuest?: boolean;
+  avatarColor?: string;
+  createdAt: number;
+}
+
+const USERS_LIST_STORAGE_KEY = 'nodevox_users_v1';
+const ACTIVE_USER_ID_STORAGE_KEY = 'nodevox_active_user_id_v1';
+
+const AVATAR_COLORS = [
+  '#4f46e5', '#2563eb', '#0284c7', '#0d9488',
+  '#059669', '#d97706', '#dc2626', '#7c3aed', '#db2777'
+];
+
+export const getRandomAvatarColor = (name: string): string => {
+  let hash = 0;
+  for (let i = 0; i < name.length; i++) {
+    hash = name.charCodeAt(i) + ((hash << 5) - hash);
+  }
+  const index = Math.abs(hash) % AVATAR_COLORS.length;
+  return AVATAR_COLORS[index];
+};
+
+export const createGuestUser = (): UserProfile => {
+  const randomSuffix = Math.random().toString(36).substring(2, 8);
+  const id = `guest_${randomSuffix}`;
+  return {
+    id,
+    name: `Guest (${randomSuffix})`,
+    isGuest: true,
+    avatarColor: getRandomAvatarColor(id),
+    createdAt: Date.now(),
+  };
+};
+
+export const loadStoredUsers = (): { users: UserProfile[]; activeUser: UserProfile } => {
+  try {
+    const raw = localStorage.getItem(USERS_LIST_STORAGE_KEY);
+    let list: UserProfile[] = raw ? JSON.parse(raw) : [];
+    if (!Array.isArray(list)) list = [];
+
+    const savedActiveId = localStorage.getItem(ACTIVE_USER_ID_STORAGE_KEY);
+    let active = list.find((u) => u.id === savedActiveId);
+
+    if (!active) {
+      if (list.length > 0) {
+        active = list[0];
+      } else {
+        active = createGuestUser();
+        list = [active];
+        localStorage.setItem(USERS_LIST_STORAGE_KEY, JSON.stringify(list));
+      }
+      localStorage.setItem(ACTIVE_USER_ID_STORAGE_KEY, active.id);
+    }
+    return { users: list, activeUser: active };
+  } catch (err) {
+    console.warn('Failed to load user profiles from localStorage:', err);
+    const guest = createGuestUser();
+    return { users: [guest], activeUser: guest };
+  }
+};
 
 export interface ChatMessage {
   id: string;
@@ -164,8 +240,8 @@ export interface CanvasFile {
   layoutDirection?: 'LR' | 'TB';
 }
 
-const CANVASES_STORAGE_KEY = 'nodevox_canvases_v1';
-const ACTIVE_CANVAS_STORAGE_KEY = 'nodevox_active_canvas_id_v1';
+export const getUserCanvasesStorageKey = (userId: string) => `nodevox:user:${userId}:canvases_v1`;
+export const getUserActiveCanvasStorageKey = (userId: string) => `nodevox:user:${userId}:active_canvas_id_v1`;
 
 export const createDefaultCanvas = (title = 'Untitled Architecture 1'): CanvasFile => ({
   id: `canvas-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
@@ -191,13 +267,13 @@ export const formatCanvasDate = (timestamp: number): string => {
   return new Date(timestamp).toLocaleDateString([], { month: 'short', day: 'numeric' });
 };
 
-const loadInitialCanvases = (): { canvases: CanvasFile[]; activeId: string } => {
+export const loadInitialCanvasesForUser = (userId: string): { canvases: CanvasFile[]; activeId: string } => {
   try {
-    const raw = localStorage.getItem(CANVASES_STORAGE_KEY);
+    const raw = localStorage.getItem(getUserCanvasesStorageKey(userId));
     if (raw) {
       const parsed = JSON.parse(raw);
       if (Array.isArray(parsed) && parsed.length > 0) {
-        const savedActiveId = localStorage.getItem(ACTIVE_CANVAS_STORAGE_KEY);
+        const savedActiveId = localStorage.getItem(getUserActiveCanvasStorageKey(userId));
         const activeExists = parsed.some((c) => c.id === savedActiveId);
         return {
           canvases: parsed,
@@ -206,7 +282,7 @@ const loadInitialCanvases = (): { canvases: CanvasFile[]; activeId: string } => 
       }
     }
   } catch (err) {
-    console.warn('Failed to load canvases from localStorage:', err);
+    console.warn(`Failed to load canvases for user ${userId} from localStorage:`, err);
   }
   const defaultCanvas = createDefaultCanvas('Untitled Architecture 1');
   return {
@@ -251,7 +327,19 @@ const INITIAL_MESSAGES: ChatMessage[] = [
 ];
 
 function DiagramCanvas() {
-  const [initialData] = useState(() => loadInitialCanvases());
+  const [userState, setUserState] = useState(() => loadStoredUsers());
+  const [users, setUsers] = useState<UserProfile[]>(userState.users);
+  const [activeUser, setActiveUser] = useState<UserProfile>(userState.activeUser);
+  const [isProfileModalOpen, setIsProfileModalOpen] = useState<boolean>(false);
+  const [newProfileName, setNewProfileName] = useState<string>('');
+  const [newProfileEmail, setNewProfileEmail] = useState<string>('');
+
+  const activeUserRef = useRef<UserProfile>(activeUser);
+  useEffect(() => {
+    activeUserRef.current = activeUser;
+  }, [activeUser]);
+
+  const [initialData] = useState(() => loadInitialCanvasesForUser(activeUser.id));
   const [canvases, setCanvases] = useState<CanvasFile[]>(initialData.canvases);
   const [activeCanvasId, setActiveCanvasId] = useState<string>(initialData.activeId);
   const [isFilesOpen, setIsFilesOpen] = useState<boolean>(true);
@@ -293,22 +381,32 @@ function DiagramCanvas() {
     );
   }, [nodes, edges, messages, activeCanvasId]);
 
-  // Persist canvases list and active ID to localStorage
+  // Persist canvases list and active ID to localStorage scoped by user
   useEffect(() => {
     try {
-      localStorage.setItem(CANVASES_STORAGE_KEY, JSON.stringify(canvases));
+      localStorage.setItem(getUserCanvasesStorageKey(activeUser.id), JSON.stringify(canvases));
     } catch (err) {
-      console.warn('Failed to save canvases to localStorage:', err);
+      console.warn(`Failed to save canvases for user ${activeUser.id} to localStorage:`, err);
     }
-  }, [canvases]);
+  }, [canvases, activeUser.id]);
 
   useEffect(() => {
     try {
-      localStorage.setItem(ACTIVE_CANVAS_STORAGE_KEY, activeCanvasId);
+      localStorage.setItem(getUserActiveCanvasStorageKey(activeUser.id), activeCanvasId);
     } catch (err) {
-      console.warn('Failed to save active canvas ID to localStorage:', err);
+      console.warn(`Failed to save active canvas ID for user ${activeUser.id} to localStorage:`, err);
     }
-  }, [activeCanvasId]);
+  }, [activeCanvasId, activeUser.id]);
+
+  // Persist users list & active user ID
+  useEffect(() => {
+    try {
+      localStorage.setItem(USERS_LIST_STORAGE_KEY, JSON.stringify(users));
+      localStorage.setItem(ACTIVE_USER_ID_STORAGE_KEY, activeUser.id);
+    } catch (err) {
+      console.warn('Failed to save users to localStorage:', err);
+    }
+  }, [users, activeUser.id]);
 
   const [wsStatus, setWsStatus] = useState<'connecting' | 'connected' | 'disconnected'>('disconnected');
   const [wsNotice, setWsNotice] = useState<string | null>(null);
@@ -771,6 +869,106 @@ function DiagramCanvas() {
     [applyLayout]
   );
 
+  // User profile switching & management handlers
+  const handleSwitchUser = useCallback(
+    (targetUser: UserProfile) => {
+      if (targetUser.id === activeUserRef.current.id) {
+        setIsProfileModalOpen(false);
+        return;
+      }
+      stopAudioPlayback();
+      if (isMicActive) {
+        stopMicrophone();
+      }
+
+      // 1. Immediately switch active user
+      setActiveUser(targetUser);
+      activeUserRef.current = targetUser;
+
+      // 2. Load the isolated user's canvases and chats from scoped storage
+      const userData = loadInitialCanvasesForUser(targetUser.id);
+      setCanvases(userData.canvases);
+      setActiveCanvasId(userData.activeId);
+      activeCanvasIdRef.current = userData.activeId;
+
+      const activeC = userData.canvases.find((c) => c.id === userData.activeId) || userData.canvases[0];
+      setNodes(activeC.nodes || []);
+      setEdges(activeC.edges || []);
+      setMessages(activeC.messages && activeC.messages.length > 0 ? activeC.messages : INITIAL_MESSAGES);
+      setTranscript('');
+      setPartialTranscript('');
+      setAgentState('idle');
+      setIsProfileModalOpen(false);
+
+      // 3. Notify backend over WebSocket about user switch
+      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+        try {
+          wsRef.current.send(
+            JSON.stringify({
+              type: 'set_user',
+              user_id: targetUser.id,
+            })
+          );
+          wsRef.current.send(
+            JSON.stringify({
+              type: 'set_canvas',
+              user_id: targetUser.id,
+              canvas_id: activeC.id,
+              nodes: (activeC.nodes || []).map((n) => ({ id: n.id, data: n.data })),
+              edges: (activeC.edges || []).map((e) => ({
+                id: e.id,
+                source: e.source,
+                target: e.target,
+                label: e.label,
+              })),
+            })
+          );
+        } catch (err) {
+          console.warn('Failed to notify backend of user switch:', err);
+        }
+      }
+
+      setTimeout(() => {
+        fitView({ padding: 0.25, duration: 300 });
+      }, 50);
+    },
+    [fitView, isMicActive, stopAudioPlayback, stopMicrophone]
+  );
+
+  const handleCreateProfile = useCallback(
+    (e: React.FormEvent) => {
+      e.preventDefault();
+      const cleanName = newProfileName.trim();
+      if (!cleanName) return;
+
+      const newId = `user_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
+      const newUser: UserProfile = {
+        id: newId,
+        name: cleanName,
+        email: newProfileEmail.trim() || undefined,
+        isGuest: false,
+        avatarColor: getRandomAvatarColor(cleanName),
+        createdAt: Date.now(),
+      };
+
+      setUsers((prev) => [...prev, newUser]);
+      setNewProfileName('');
+      setNewProfileEmail('');
+      handleSwitchUser(newUser);
+    },
+    [handleSwitchUser, newProfileEmail, newProfileName]
+  );
+
+  const handleSignOut = useCallback(() => {
+    stopAudioPlayback();
+    if (isMicActive) {
+      stopMicrophone();
+    }
+    const freshGuest = createGuestUser();
+    setUsers((prev) => [...prev, freshGuest]);
+    handleSwitchUser(freshGuest);
+  }, [handleSwitchUser, isMicActive, stopAudioPlayback, stopMicrophone]);
+
   // Canvas Switch Handler
   const handleSelectCanvas = useCallback(
     (canvasId: string) => {
@@ -797,6 +995,7 @@ function DiagramCanvas() {
           wsRef.current.send(
             JSON.stringify({
               type: 'set_canvas',
+              user_id: activeUserRef.current.id,
               canvas_id: canvasId,
               nodes: (target.nodes || []).map((n) => ({ id: n.id, data: n.data })),
               edges: (target.edges || []).map((e) => ({
@@ -813,10 +1012,14 @@ function DiagramCanvas() {
       }
 
       // Sync active canvas with backend HTTP endpoint
-      fetch(`${HTTP_BACKEND_URL}/api/canvas`, {
+      fetch(`${HTTP_BACKEND_URL}/api/canvas?user_id=${encodeURIComponent(activeUserRef.current.id)}`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'X-User-Id': activeUserRef.current.id,
+        },
         body: JSON.stringify({
+          user_id: activeUserRef.current.id,
           canvas_id: canvasId,
           nodes: (target.nodes || []).map((n) => ({ id: n.id, data: n.data })),
           edges: (target.edges || []).map((e) => ({
@@ -858,6 +1061,7 @@ function DiagramCanvas() {
         wsRef.current.send(
           JSON.stringify({
             type: 'set_canvas',
+            user_id: activeUserRef.current.id,
             canvas_id: newCanvas.id,
             nodes: [],
             edges: [],
@@ -866,10 +1070,14 @@ function DiagramCanvas() {
       } catch {}
     }
 
-    fetch(`${HTTP_BACKEND_URL}/api/canvas`, {
+    fetch(`${HTTP_BACKEND_URL}/api/canvas?user_id=${encodeURIComponent(activeUserRef.current.id)}`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        'X-User-Id': activeUserRef.current.id,
+      },
       body: JSON.stringify({
+        user_id: activeUserRef.current.id,
         canvas_id: newCanvas.id,
         nodes: [],
         edges: [],
@@ -938,7 +1146,8 @@ function DiagramCanvas() {
     const connectWebSocket = () => {
       if (isCleanedUp) return;
       setWsStatus('connecting');
-      const ws = new WebSocket(WS_BACKEND_URL);
+      const wsUrl = getWsBackendUrl(activeUser.id);
+      const ws = new WebSocket(wsUrl);
       wsRef.current = ws;
 
       ws.onopen = () => {
@@ -948,13 +1157,14 @@ function DiagramCanvas() {
         }
         setWsStatus('connected');
         setWsNotice(null);
-        console.log('Connected to NodeVox backend WebSocket at', WS_BACKEND_URL);
+        console.log('Connected to NodeVox backend WebSocket at', wsUrl);
 
         // Sync active canvas with backend on connection
         try {
           ws.send(
             JSON.stringify({
               type: 'set_canvas',
+              user_id: activeUser.id,
               canvas_id: activeCanvasIdRef.current,
             })
           );
@@ -1161,7 +1371,7 @@ function DiagramCanvas() {
         setIsSubmitting(false);
         stopAudioPlayback();
         stopMicrophone();
-        setWsNotice(`Backend unreachable at ${WS_BACKEND_URL}. Reconnecting in 3s (HTTP prompt fallback available).`);
+        setWsNotice(`Backend unreachable. Reconnecting in 3s (HTTP prompt fallback available).`);
         if (reconnectTimeout) {
           clearTimeout(reconnectTimeout);
         }
@@ -1185,7 +1395,7 @@ function DiagramCanvas() {
         wsRef.current.close();
       }
     };
-  }, [clearThinkingTimeout, queueAudioForPlayback, stopAudioPlayback, stopMicrophone, updateDiagramFromData]);
+  }, [activeUser.id, clearThinkingTimeout, queueAudioForPlayback, stopAudioPlayback, stopMicrophone, updateDiagramFromData]);
 
   // Start microphone streaming (16kHz mono 16-bit PCM with linear interpolation downsampling)
   const startMicrophone = async () => {
@@ -1196,7 +1406,8 @@ function DiagramCanvas() {
     setMicError(null);
 
     if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
-      const msg = `Backend is disconnected (${WS_BACKEND_URL}). Please start uvicorn backend.main:app first.`;
+      const wsUrl = getWsBackendUrl(activeUserRef.current.id);
+      const msg = `Backend is disconnected (${wsUrl}). Please start uvicorn backend.main:app first.`;
       setMicError(msg);
       setAgentReply(msg);
       return;
@@ -1358,12 +1569,22 @@ function DiagramCanvas() {
     setEdges([]);
 
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({ type: 'reset', canvas_id: activeCanvasIdRef.current }));
+      wsRef.current.send(
+        JSON.stringify({
+          type: 'reset',
+          user_id: activeUserRef.current.id,
+          canvas_id: activeCanvasIdRef.current,
+        })
+      );
     } else {
       try {
-        await fetch(`${HTTP_BACKEND_URL}/api/reset?canvas_id=${encodeURIComponent(activeCanvasIdRef.current)}`, {
-          method: 'POST',
-        });
+        await fetch(
+          `${HTTP_BACKEND_URL}/api/reset?user_id=${encodeURIComponent(activeUserRef.current.id)}&canvas_id=${encodeURIComponent(activeCanvasIdRef.current)}`,
+          {
+            method: 'POST',
+            headers: { 'X-User-Id': activeUserRef.current.id },
+          }
+        );
       } catch (err) {
         console.warn('HTTP reset fallback failed:', err);
       }
@@ -1432,7 +1653,15 @@ function DiagramCanvas() {
     // 1. Try sending over WebSocket if open
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       try {
-        wsRef.current.send(JSON.stringify({ type: 'text', text: query, canvas_id: activeCanvasIdRef.current, input_mode: 'text' }));
+        wsRef.current.send(
+          JSON.stringify({
+            type: 'text',
+            user_id: activeUserRef.current.id,
+            text: query,
+            canvas_id: activeCanvasIdRef.current,
+            input_mode: 'text',
+          })
+        );
         return;
       } catch (err) {
         console.warn('WebSocket send failed, falling back to HTTP /api/prompt:', err);
@@ -1445,8 +1674,14 @@ function DiagramCanvas() {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
+          'X-User-Id': activeUserRef.current.id,
         },
-        body: JSON.stringify({ text: query, canvas_id: activeCanvasIdRef.current, input_mode: 'text' }),
+        body: JSON.stringify({
+          user_id: activeUserRef.current.id,
+          text: query,
+          canvas_id: activeCanvasIdRef.current,
+          input_mode: 'text',
+        }),
       });
 
       if (!response.ok) {
@@ -1600,10 +1835,10 @@ function DiagramCanvas() {
             className={`status-pill ws-${wsStatus}`}
             title={
               wsStatus === 'connected'
-                ? `Connected to ${WS_BACKEND_URL}`
+                ? `Connected to WebSocket (${activeUser.id})`
                 : wsStatus === 'connecting'
-                ? `Connecting to ${WS_BACKEND_URL}...`
-                : `Disconnected from ${WS_BACKEND_URL} (Auto-reconnecting)`
+                ? `Connecting to WebSocket...`
+                : `Disconnected from WebSocket (Auto-reconnecting)`
             }
           >
             ● {wsStatus === 'connected' ? 'Connected' : wsStatus === 'connecting' ? 'Connecting...' : 'Disconnected'}
@@ -1659,6 +1894,29 @@ function DiagramCanvas() {
             <MessageSquare size={14} />
             <span>Chat</span>
             {messages.length > 1 && <span className="action-pill-count">{messages.length}</span>}
+          </button>
+
+          {/* User Profile / Account Switcher Button */}
+          <button
+            onClick={() => setIsProfileModalOpen(true)}
+            className="action-btn user-profile-btn"
+            title={`Signed in as ${activeUser.name} (${activeUser.isGuest ? 'Guest' : 'User'}) - Click to switch profile or sign out`}
+          >
+            <div
+              className="user-profile-avatar"
+              style={{ backgroundColor: activeUser.avatarColor || '#4f46e5' }}
+            >
+              {activeUser.name.charAt(0).toUpperCase()}
+            </div>
+            <div className="user-profile-info">
+              <span className="user-profile-name">{activeUser.name}</span>
+              {activeUser.isGuest ? (
+                <span className="user-profile-badge-tag guest">Guest</span>
+              ) : (
+                <span className="user-profile-badge-tag verified">Personal</span>
+              )}
+            </div>
+            <ChevronDown size={13} className="user-profile-arrow" />
           </button>
         </div>
       </header>
@@ -2097,6 +2355,146 @@ function DiagramCanvas() {
           </aside>
         )}
       </div>
+
+      {/* User Account / Profile Switcher Modal */}
+      {isProfileModalOpen && (
+        <div className="user-modal-overlay" onClick={() => setIsProfileModalOpen(false)}>
+          <div className="user-modal-dialog" onClick={(e) => e.stopPropagation()}>
+            <div className="user-modal-header">
+              <div className="user-modal-title">
+                <Shield size={18} className="user-modal-title-icon" />
+                <h3>Account & Data Isolation</h3>
+              </div>
+              <button
+                type="button"
+                className="user-modal-close-btn"
+                onClick={() => setIsProfileModalOpen(false)}
+                title="Close"
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            <div className="user-modal-body">
+              {/* Active Profile Banner */}
+              <div className="active-profile-card">
+                <div
+                  className="active-profile-avatar"
+                  style={{ backgroundColor: activeUser.avatarColor || '#4f46e5' }}
+                >
+                  {activeUser.name.charAt(0).toUpperCase()}
+                </div>
+                <div className="active-profile-meta">
+                  <div className="active-profile-name-row">
+                    <span className="active-profile-name">{activeUser.name}</span>
+                    <span className="active-badge">Active</span>
+                  </div>
+                  <span className="active-profile-id">User ID: {activeUser.id}</span>
+                  {activeUser.email && (
+                    <span className="active-profile-email">{activeUser.email}</span>
+                  )}
+                </div>
+              </div>
+
+              <div className="isolation-notice">
+                <Shield size={14} />
+                <span>
+                  All canvases, chat history, and voice sessions are strictly isolated under this user account.
+                </span>
+              </div>
+
+              {/* Profiles Switcher List */}
+              <div className="profiles-section">
+                <label className="profiles-section-label">Profiles on this device</label>
+                <div className="profiles-list">
+                  {users.map((u) => {
+                    const isCurrent = u.id === activeUser.id;
+                    return (
+                      <div
+                        key={u.id}
+                        className={`profile-item ${isCurrent ? 'selected' : ''}`}
+                        onClick={() => handleSwitchUser(u)}
+                      >
+                        <div
+                          className="profile-item-avatar"
+                          style={{ backgroundColor: u.avatarColor || '#4f46e5' }}
+                        >
+                          {u.name.charAt(0).toUpperCase()}
+                        </div>
+                        <div className="profile-item-details">
+                          <span className="profile-item-name">{u.name}</span>
+                          <span className="profile-item-meta">
+                            {u.isGuest ? 'Guest Session' : u.email || 'Local Profile'}
+                          </span>
+                        </div>
+                        {isCurrent ? (
+                          <span className="profile-check-tag">
+                            <Check size={14} /> Active
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            className="profile-switch-btn"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleSwitchUser(u);
+                            }}
+                          >
+                            Switch
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Create New Profile Form */}
+              <div className="create-profile-section">
+                <label className="profiles-section-label">
+                  <UserPlus size={14} /> Create New Profile / Account
+                </label>
+                <form onSubmit={handleCreateProfile} className="create-profile-form">
+                  <input
+                    type="text"
+                    value={newProfileName}
+                    onChange={(e) => setNewProfileName(e.target.value)}
+                    placeholder="Profile name (e.g. Alex, Work, Personal)"
+                    className="profile-input"
+                    required
+                  />
+                  <input
+                    type="email"
+                    value={newProfileEmail}
+                    onChange={(e) => setNewProfileEmail(e.target.value)}
+                    placeholder="Optional email"
+                    className="profile-input"
+                  />
+                  <button
+                    type="submit"
+                    className="create-profile-submit-btn"
+                    disabled={!newProfileName.trim()}
+                  >
+                    <Plus size={14} /> Create & Switch
+                  </button>
+                </form>
+              </div>
+            </div>
+
+            <div className="user-modal-footer">
+              <button
+                type="button"
+                className="sign-out-btn"
+                onClick={handleSignOut}
+                title="Sign out and start a fresh isolated guest session"
+              >
+                <LogOut size={14} />
+                <span>Sign Out (New Guest)</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
