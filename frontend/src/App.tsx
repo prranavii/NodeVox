@@ -453,35 +453,34 @@ function DiagramCanvas() {
     };
   }, [isCanvasMenuOpen]);
 
-  // View mode switcher: 'landing' (overview & local setup) or 'studio' (live canvas workspace)
+  // View mode switcher: 'landing' (Overview / Landing Page) or 'studio' (live canvas workspace)
+  // Defaults strictly to 'landing' (Overview) on initial load on /
+  // Only opens Studio directly if the URL explicitly includes #studio or ?view=studio / ?studio=true
   const [viewMode, setViewMode] = useState<'landing' | 'studio'>(() => {
     if (typeof window !== 'undefined') {
+      try {
+        localStorage.removeItem('nodevox_view_mode');
+      } catch {}
       const urlParams = new URLSearchParams(window.location.search);
-      if (urlParams.get('studio') === 'true' || window.location.hash === '#studio') {
+      if (
+        urlParams.get('studio') === 'true' ||
+        urlParams.get('view') === 'studio' ||
+        window.location.hash === '#studio'
+      ) {
         return 'studio';
       }
-      return (localStorage.getItem('nodevox_view_mode') as 'landing' | 'studio') || 'landing';
     }
     return 'landing';
   });
 
-  const handleLaunchStudio = (initialPrompt?: string) => {
-    unlockAudioContext();
-    setViewMode('studio');
-    try {
-      localStorage.setItem('nodevox_view_mode', 'studio');
-    } catch {
-      // ignore
+  const handleReturnToOverview = useCallback(() => {
+    setViewMode('landing');
+    if (typeof window !== 'undefined' && (window.location.hash || window.location.search)) {
+      try {
+        window.history.replaceState(null, '', window.location.pathname);
+      } catch {}
     }
-    if (initialPrompt) {
-      setManualText(initialPrompt);
-      setTimeout(() => {
-        if (textareaRef.current) {
-          textareaRef.current.focus();
-        }
-      }, 150);
-    }
-  };
+  }, []);
 
   // Track typed prompts to prevent duplicate voice bubbles from backend echoes
   const recentTypedPromptRef = useRef<string>('');
@@ -525,6 +524,27 @@ function DiagramCanvas() {
       console.debug('AudioContext unlock notice:', e);
     }
   }, []);
+
+  const handleOpenStudio = useCallback(() => {
+    unlockAudioContext();
+    setViewMode('studio');
+  }, [unlockAudioContext]);
+
+  const handleLaunchStudio = useCallback(
+    (initialPrompt?: string) => {
+      unlockAudioContext();
+      setViewMode('studio');
+      if (initialPrompt) {
+        setManualText(initialPrompt);
+        setTimeout(() => {
+          if (textareaRef.current) {
+            textareaRef.current.focus();
+          }
+        }, 150);
+      }
+    },
+    [unlockAudioContext]
+  );
 
   const scrollToBottom = useCallback((smooth = true) => {
     if (messagesEndRef.current) {
@@ -1823,10 +1843,7 @@ function DiagramCanvas() {
         <div className="header-zone-left">
           <div
             className="logo-badge"
-            onClick={() => {
-              setViewMode('landing');
-              try { localStorage.setItem('nodevox_view_mode', 'landing'); } catch {}
-            }}
+            onClick={handleReturnToOverview}
             style={{ cursor: 'pointer' }}
             title="Return to Overview & Download"
           >
@@ -1834,10 +1851,7 @@ function DiagramCanvas() {
           </div>
           <span
             className="brand-title"
-            onClick={() => {
-              setViewMode('landing');
-              try { localStorage.setItem('nodevox_view_mode', 'landing'); } catch {}
-            }}
+            onClick={handleReturnToOverview}
             style={{ cursor: 'pointer' }}
             title="Return to Overview & Download"
           >
@@ -1848,10 +1862,7 @@ function DiagramCanvas() {
           <div className="view-mode-tabs">
             <button
               type="button"
-              onClick={() => {
-                setViewMode('landing');
-                try { localStorage.setItem('nodevox_view_mode', 'landing'); } catch {}
-              }}
+              onClick={handleReturnToOverview}
               className="view-mode-tab"
               title="Return to Overview & Local Download"
             >
@@ -1859,10 +1870,7 @@ function DiagramCanvas() {
             </button>
             <button
               type="button"
-              onClick={() => {
-                setViewMode('studio');
-                try { localStorage.setItem('nodevox_view_mode', 'studio'); } catch {}
-              }}
+              onClick={handleOpenStudio}
               className="view-mode-tab active"
               title="Live Architecture Studio"
             >
@@ -2209,7 +2217,7 @@ function DiagramCanvas() {
                       <span>.bat</span>
                     </a>
                     <button
-                      onClick={() => setViewMode('landing')}
+                      onClick={handleReturnToOverview}
                       className="offline-banner-btn-text"
                       title="View complete local setup guide"
                     >
