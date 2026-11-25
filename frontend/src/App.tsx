@@ -122,10 +122,18 @@ export const getWsBackendUrl = (userId?: string): string => {
   if (meta.env?.VITE_WS_URL) {
     base = meta.env.VITE_WS_URL;
   } else {
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const rawHost = window.location.hostname && window.location.hostname !== '' ? window.location.hostname : '127.0.0.1';
-    const hostname = rawHost === 'localhost' ? '127.0.0.1' : rawHost;
-    base = `${protocol}//${hostname}:8000/ws/voice`;
+    const isLocal =
+      typeof window !== 'undefined' &&
+      (window.location.hostname === 'localhost' ||
+        window.location.hostname === '127.0.0.1' ||
+        window.location.hostname === '');
+    if (isLocal) {
+      base = 'ws://127.0.0.1:8000/ws/voice';
+    } else {
+      const protocol = typeof window !== 'undefined' && window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const host = typeof window !== 'undefined' && window.location.host ? window.location.host : '127.0.0.1:8000';
+      base = `${protocol}//${host}/ws/voice`;
+    }
   }
   if (userId) {
     const sep = base.includes('?') ? '&' : '?';
@@ -148,10 +156,15 @@ export const getHttpBackendUrl = (): string => {
       // fallback
     }
   }
-  const protocol = window.location.protocol === 'https:' ? 'https:' : 'http:';
-  const rawHost = window.location.hostname && window.location.hostname !== '' ? window.location.hostname : '127.0.0.1';
-  const hostname = rawHost === 'localhost' ? '127.0.0.1' : rawHost;
-  return `${protocol}//${hostname}:8000`;
+  const isLocal =
+    typeof window !== 'undefined' &&
+    (window.location.hostname === 'localhost' ||
+      window.location.hostname === '127.0.0.1' ||
+      window.location.hostname === '');
+  if (isLocal) {
+    return 'http://127.0.0.1:8000';
+  }
+  return typeof window !== 'undefined' && window.location.origin ? window.location.origin : 'http://127.0.0.1:8000';
 };
 
 export const HTTP_BACKEND_URL = getHttpBackendUrl();
@@ -2165,6 +2178,56 @@ function DiagramCanvas() {
               }}
             />
           </ReactFlow>
+
+          {/* Studio Backend/Ollama Connection Guide Banner */}
+          {wsStatus === 'disconnected' && (
+            <div className="backend-offline-banner">
+              <div className="offline-banner-content">
+                <div className="offline-banner-header">
+                  <div className="offline-banner-title">
+                    <span className="offline-dot" />
+                    <strong>Local Backend &amp; SLM Disconnected</strong>
+                    <span className="offline-sub">Reconnecting automatically...</span>
+                  </div>
+                  <div className="offline-banner-actions">
+                    <a
+                      href="/downloads/start-nodevox.ps1"
+                      download="start-nodevox.ps1"
+                      className="offline-banner-btn primary"
+                      title="Download one-click PowerShell launcher script"
+                    >
+                      <Download size={13} />
+                      <span>Launcher (.ps1)</span>
+                    </a>
+                    <a
+                      href="/downloads/start-nodevox.bat"
+                      download="start-nodevox.bat"
+                      className="offline-banner-btn"
+                      title="Download Windows Command Batch script"
+                    >
+                      <Download size={13} />
+                      <span>.bat</span>
+                    </a>
+                    <button
+                      onClick={() => setViewMode('landing')}
+                      className="offline-banner-btn-text"
+                      title="View complete local setup guide"
+                    >
+                      Setup Guide
+                    </button>
+                  </div>
+                </div>
+                <div className="offline-banner-instructions">
+                  <span>To interact via voice and synthesize AI diagrams locally, start the backend and Ollama:</span>
+                  <div className="offline-cmd-row">
+                    <code className="offline-cmd-pill">uvicorn backend.main:app --host 127.0.0.1 --port 8000</code>
+                    <span className="offline-cmd-sep">&amp;</span>
+                    <code className="offline-cmd-pill">ollama run qwen2.5:1.5b</code>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
 
           {/* Floating canvas notices for connection or mic error */}
           {((wsNotice && wsStatus === 'disconnected') || micError) && (

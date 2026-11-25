@@ -17,6 +17,8 @@ from typing import Optional, Dict, List, Any, Set, Tuple
 import numpy as np
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Query, Header
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from backend.diagram_state import DiagramState
@@ -42,9 +44,16 @@ app = FastAPI(
     version="1.0.0",
 )
 
+# Resolve CORS configuration via ALLOWED_ORIGINS env var
+raw_origins = os.getenv("ALLOWED_ORIGINS", "*").strip()
+if raw_origins == "*":
+    allowed_origins = ["*"]
+else:
+    allowed_origins = [orig.strip() for orig in raw_origins.split(",") if orig.strip()]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=allowed_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -848,6 +857,59 @@ async def websocket_voice_endpoint(websocket: WebSocket, user_id: Optional[str] 
             await websocket.close()
         except Exception:
             pass
+
+
+# Paths for frontend static assets and setup downloads
+backend_dir = os.path.dirname(os.path.abspath(__file__))
+repo_root = os.path.dirname(backend_dir)
+frontend_dist = os.path.join(repo_root, "frontend", "dist")
+frontend_public_downloads = os.path.join(repo_root, "frontend", "public", "downloads")
+dist_downloads = os.path.join(frontend_dist, "downloads")
+
+# Mount downloads directory if present
+if os.path.isdir(dist_downloads):
+    app.mount("/downloads", StaticFiles(directory=dist_downloads), name="downloads")
+elif os.path.isdir(frontend_public_downloads):
+    app.mount("/downloads", StaticFiles(directory=frontend_public_downloads), name="downloads")
+
+# Mount Vite dist assets if built
+dist_assets = os.path.join(frontend_dist, "assets")
+if os.path.isdir(dist_assets):
+    app.mount("/assets", StaticFiles(directory=dist_assets), name="assets")
+
+
+@app.get("/{full_path:path}")
+async def serve_spa(full_path: str):
+    """
+    Serves built frontend static files and provides SPA routing fallback to index.html.
+    Never intercepts backend API routes or WebSocket endpoints.
+    """
+    if os.path.isdir(frontend_dist):
+        clean_path = full_path.lstrip("/")
+        # 1. Direct file match inside frontend/dist (e.g. favicon.ico, vite.svg)
+        candidate_file = os.path.join(frontend_dist, clean_path)
+        if clean_path and os.path.isfile(candidate_file):
+            return FileResponse(candidate_file)
+
+        # 2. Check public downloads folder fallback
+        if clean_path.startswith("downloads/"):
+            rel_dl = clean_path[len("downloads/"):].lstrip("/")
+            candidate_dl = os.path.join(frontend_public_downloads, rel_dl)
+            if os.path.isfile(candidate_dl):
+                return FileResponse(candidate_dl)
+
+        # 3. Fallback to index.html for React Flow client-side SPA routing
+        index_html = os.path.join(frontend_dist, "index.html")
+        if os.path.isfile(index_html):
+            return FileResponse(index_html)
+
+    return {
+        "status": "online",
+        "service": "NodeVox Backend",
+        "message": "FastAPI backend is running. Build frontend/dist with 'npm run build' to serve the SPA studio.",
+        "docs_url": "/docs",
+        "health_url": "/health",
+    }
 
 
 if __name__ == "__main__":

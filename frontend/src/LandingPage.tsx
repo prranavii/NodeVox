@@ -27,6 +27,7 @@ import {
   Activity,
   HardDrive,
   Cloud,
+  FileText,
 } from 'lucide-react';
 
 interface LandingPageProps {
@@ -995,6 +996,16 @@ start http://127.0.0.1:5173
                 <Download size={15} />
                 <span>Download start-nodevox.bat</span>
               </button>
+              <a
+                href="/downloads/README-LOCAL-STUDIO.md"
+                download="README-LOCAL-STUDIO.md"
+                className="launcher-download-btn-subtle"
+                title="Download Local Studio Setup Guide"
+                style={{ textDecoration: 'none' }}
+              >
+                <FileText size={15} />
+                <span>Quick-Start Guide (.md)</span>
+              </a>
             </div>
           </div>
 
