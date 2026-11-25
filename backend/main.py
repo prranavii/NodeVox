@@ -75,6 +75,20 @@ def get_or_create_user_canvas(user_id: Optional[str], canvas_id: Optional[str]) 
     return user_canvas_states[uid][cid], uid, cid
 
 
+def get_user_active_canvas(user_id: Optional[str]) -> str:
+    """Returns the active canvas ID for the given user, defaulting to 'default'."""
+    uid = str(user_id or "guest_default").strip() or "guest_default"
+    return user_active_canvas.get(uid, "default")
+
+
+def set_user_active_canvas(user_id: Optional[str], canvas_id: Optional[str]) -> str:
+    """Sets the active canvas ID for the given user and returns the clean canvas ID."""
+    uid = str(user_id or "guest_default").strip() or "guest_default"
+    cid = str(canvas_id or "default").strip() or "default"
+    user_active_canvas[uid] = cid
+    return cid
+
+
 def register_user_ws(user_id: str, websocket: WebSocket) -> None:
     if user_id not in user_connections:
         user_connections[user_id] = set()
@@ -394,7 +408,7 @@ async def websocket_voice_endpoint(websocket: WebSocket, user_id: Optional[str] 
     sample_count = 0
 
     session_canvas_id = get_user_active_canvas(session_user_id)
-    curr_diag = get_or_create_user_canvas(session_user_id, session_canvas_id)
+    curr_diag, _, session_canvas_id = get_or_create_user_canvas(session_user_id, session_canvas_id)
 
     # Send initial clean diagram state to client
     await websocket.send_text(
@@ -414,7 +428,7 @@ async def websocket_voice_endpoint(websocket: WebSocket, user_id: Optional[str] 
 
     async def broadcast_diagram() -> None:
         """Pushes latest diagram state over WebSocket to clients of this specific user."""
-        c_diag = get_or_create_user_canvas(session_user_id, session_canvas_id)
+        c_diag, _, _ = get_or_create_user_canvas(session_user_id, session_canvas_id)
         await broadcast_diagram_to_user(
             user_id=session_user_id,
             diagram_dict=c_diag.to_dict(),
@@ -441,7 +455,7 @@ async def websocket_voice_endpoint(websocket: WebSocket, user_id: Optional[str] 
             )
 
             # Get user diagram state
-            c_diag = get_or_create_user_canvas(session_user_id, session_canvas_id)
+            c_diag, _, _ = get_or_create_user_canvas(session_user_id, session_canvas_id)
             user_isolated_diagram = DiagramState()
             user_isolated_diagram.load_from_dict(c_diag.to_dict())
 
@@ -668,7 +682,7 @@ async def websocket_voice_endpoint(websocket: WebSocket, user_id: Optional[str] 
                         session_user_id = new_uid
                         register_user_ws(session_user_id, websocket)
                         session_canvas_id = get_user_active_canvas(session_user_id)
-                        curr_diag = get_or_create_user_canvas(session_user_id, session_canvas_id)
+                        curr_diag, _, session_canvas_id = get_or_create_user_canvas(session_user_id, session_canvas_id)
                         vad.reset()
                         agent.reset()
                         await websocket.send_text(
@@ -698,7 +712,7 @@ async def websocket_voice_endpoint(websocket: WebSocket, user_id: Optional[str] 
                     logger.info("Client [user '%s'] switched active canvas to '%s'", session_user_id, target_canvas_id)
                     session_canvas_id = target_canvas_id
                     set_user_active_canvas(session_user_id, target_canvas_id)
-                    canvas_diag = get_or_create_user_canvas(session_user_id, target_canvas_id)
+                    canvas_diag, _, _ = get_or_create_user_canvas(session_user_id, target_canvas_id)
                     if "nodes" in payload or "edges" in payload:
                         canvas_diag.load_from_dict(payload)
                     vad.reset()
@@ -711,7 +725,7 @@ async def websocket_voice_endpoint(websocket: WebSocket, user_id: Optional[str] 
                         })
                     )
                 elif msg_type == "reset":
-                    c_diag = get_or_create_user_canvas(session_user_id, session_canvas_id)
+                    c_diag, _, _ = get_or_create_user_canvas(session_user_id, session_canvas_id)
                     c_diag.reset_diagram()
                     vad.reset()
                     agent.reset()
