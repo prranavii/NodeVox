@@ -1,235 +1,258 @@
-# NodeVox 🎙️📐
-> **100% Free, Local-First Voice Thinking Partner and Live System Architecture Diagrammer.**  
-> Zero paid cloud subscriptions. Zero external API keys. Runs entirely on your local machine.
+# NodeVox
 
----
+A local-first, voice-driven system architecture agent that turns natural language and spoken descriptions into live, auto-laid-out architecture diagrams. Runs on your own machine with no external LLM API keys or paid cloud subscriptions.
 
-## 🌟 Overview
+## Overview
 
-**NodeVox** is a real-time conversational partner for software engineers and systems architects. As you speak aloud about distributed architectures, microservices, databases, queues, or workflows, NodeVox:
-1. **Listens and transcribes** your voice locally in real time using **Silero VAD** and **faster-whisper**.
-2. **Understands system intent** through a local **Ollama** Small Language Model (SLM) executing structured diagramming tools.
-3. **Renders and layouts live architecture graphs** on an interactive canvas powered by **React Flow (`@xyflow/react`)** and **Dagre**.
-4. **Replies verbally** in concise 1–2 sentence conversational turns using **Kokoro TTS** and **eSpeak-NG**.
+NodeVox pairs a real-time voice pipeline with a local small language model (SLM) and an interactive diagramming canvas:
 
----
+1. Captures speech in the browser and segments utterances with **Silero VAD** (with adaptive RMS energy fallback).
+2. Transcribes audio locally on CPU using **faster-whisper** (`distil-small.en`, `int8`).
+3. Interprets architectural intent through **Ollama** (`qwen2.5:1.5b` or `qwen2.5:7b`) using a 3-stage tool-calling and normalization pipeline.
+4. Updates and lays out directed graphs live with **React Flow (`@xyflow/react`)** and **Dagre**.
+5. Responds verbally on voice turns via **Kokoro TTS** (`af_heart`, 24 kHz WAV) and **eSpeak-NG**, while keeping typed turns quiet.
 
-## 🏛️ Architecture & Data Flow
+## Architecture
 
-```
-[Browser Mic (Web Audio)]
-          │ (16kHz mono 16-bit PCM chunks)
-          ▼
-[FastAPI Full-Duplex WebSocket: /ws/voice]
-          │
-          ├──► [Silero VAD / Adaptive Energy Fallback] (~1.2s silence pause detection)
-          │
-          ├──► [Faster-Whisper (distil-small.en, int8 CPU)]
-          │        │
-          │        ▼ (Transcribed speech)
-          ├──► [Ollama Agent (qwen2.5:7b)]
-          │        │ (Native Tool Calling)
-          │        ├──► [DiagramState (In-Memory Graph State)]
-          │        │        │
-          │        │        ▼ (JSON graph diff)
-          │        │    [React Flow + Dagre Auto-Layout (Frontend)]
-          │        │
-          │        ▼ (Concise spoken response)
-          └──► [Kokoro TTS (af_heart, 24kHz)]
-                   │ (Base64 WAV chunks)
-                   ▼
-       [Frontend Audio Playback Queue]
+```text
+Browser Mic (Web Audio API)
+  |  16 kHz mono 16-bit PCM frames
+  v
+FastAPI WebSocket (/ws/voice)
+  |-- Silero VAD / Adaptive RMS Fallback (0.9s - 1.2s silence threshold)
+  |-- faster-whisper (distil-small.en, int8 CPU)
+  |     |-- Partial transcripts (every 0.8s, beam_size=1)
+  |     |-- Final transcript (beam_size=3)
+  |-- Ollama Agent (/api/chat, qwen2.5:1.5b | qwen2.5:7b)
+  |     |-- Native tool calling -> JSON/XML extraction -> Entity fallback
+  |     |-- DiagramState (in-memory, per-user & per-canvas)
+  |     |     |-- JSON diagram_update -> React Flow + Dagre (LR / TB)
+  |-- Kokoro TTS (af_heart, 24 kHz WAV via eSpeak-NG) [voice turns only]
+        |-- Base64 WAV -> Browser Audio Playback Queue
 ```
 
----
+Typed commands sent as `text_query` JSON (or via `POST /api/prompt`) bypass VAD, STT, and automatic TTS synthesis.
 
-## 🚀 Key Features
+## Key Features
 
-* **Zero Cloud Costs**: Fully self-hosted stack running on CPU/local GPU. No OpenAI, Anthropic, or ElevenLabs keys needed.
-* **Full-Duplex Audio & Controls**: Stream raw 16kHz audio or fallback to manual typing directly in the UI.
-* **Smart Architectural Nodes**: Categorizes services into styled components with specialized icons:
-  * 🌐 `client`
-  * 🚪 `gateway` / `api`
-  * ⚙️ `service`
-  * 🗄️ `database`
-  * ⚡ `cache`
-  * 📬 `queue`
-  * 🔒 `auth`
-  * 📦 `storage`
-  * ☁️ `cloud`
-* **Automated Non-Overlapping Layout**: Uses **Dagre** to dynamically organize complex directed graphs from left to right (`LR`) without crossing wires.
-* **Interactive Canvas**: Pan, zoom, drag nodes, inspect minimap, copy architecture JSON, or export diagram specifications.
+- **Local AI Inference:** Uses Ollama locally with no OpenAI, Anthropic, or ElevenLabs keys required.
+- **Voice and Text Modes:** Full-duplex 16 kHz PCM audio streaming with live partial transcripts, plus manual text input.
+- **Resilient Tool Calling:** Executes 4 typed graph operations (`add_or_update_node`, `connect_nodes`, `remove_node`, `reset_diagram`) with parameter normalization, multi-step chaining, and fallback extraction.
+- **11 Categorized Node Types:** `client`, `gateway`, `api`, `service`, `database`, `cache`, `queue`, `auth`, `worker`, `storage`, and `cloud`.
+- **Automatic Graph Layout:** Uses Dagre to compute non-overlapping horizontal (`LR`) or vertical (`TB`) layouts.
+- **Multi-Canvas and Profile Isolation:** Scopes state per `user_id` and `canvas_id` in backend memory and browser `localStorage`.
+- **Interactive Canvas:** Pan, zoom, drag nodes, inspect the minimap, and copy or export architecture JSON.
 
----
+## Project Structure
 
-## 📋 Prerequisites
+```text
+NodeVox/
+├── backend/
+│   ├── main.py              # FastAPI HTTP & /ws/voice WebSocket server
+│   ├── voice_engine.py      # VADBuffer, FasterWhisperSTT, OllamaAgent, KokoroTTS
+│   ├── diagram_state.py     # Pydantic graph store & OLLAMA_TOOLS schemas
+│   ├── requirements.txt     # Python dependencies
+│   └── test_integration.py  # Unit & integration tests
+├── frontend/
+│   ├── src/App.tsx          # React Flow studio, audio capture & multi-canvas UI
+│   ├── src/LandingPage.tsx  # Built-in overview page
+│   ├── src/layout.ts        # Dagre auto-layout helper
+│   ├── public/downloads/    # Standalone launcher copies
+│   └── package.json         # Vite + React + @xyflow/react + dagre
+├── docs-site/               # Standalone project showcase & local setup site
+├── .env.example             # Environment variable template
+├── start-nodevox.ps1        # Windows one-click PowerShell launcher
+├── start-nodevox.bat        # Windows one-click batch launcher
+└── render.yaml              # Render deployment blueprint
+```
 
-Before running NodeVox, ensure the following are installed:
+## Prerequisites
 
-1. **Python 3.11 or 3.12**: [python.org](https://www.python.org/)
-2. **Node.js 18+ & npm**: [nodejs.org](https://nodejs.org/)
-3. **Ollama**: [ollama.com](https://ollama.com/)
-   * Start the Ollama background daemon:
-     ```bash
-     ollama serve
-     ```
-   * In another terminal, pull the recommended tool-calling SLM:
-     ```bash
-     ollama pull qwen2.5:7b
-     ```
-4. **eSpeak-NG** *(required for Kokoro TTS phonemization)*:
-   * **Windows**: Download and run the installer from the [espeak-ng releases](https://github.com/espeak-ng/espeak-ng/releases) (installed to `C:\Program Files\eSpeak NG\`).
-   * **Ubuntu / Debian**:
-     ```bash
-     sudo apt-get update && sudo apt-get install -y espeak-ng libespeak-ng-dev
-     ```
-   * **macOS**:
-     ```bash
-     brew install espeak-ng
-     ```
+- **Python 3.11 or 3.12** — [python.org](https://www.python.org/downloads/)
+- **Node.js 18+ and npm** — [nodejs.org](https://nodejs.org/)
+- **Ollama** — [ollama.com](https://ollama.com/download)
+- **eSpeak-NG** *(required for Kokoro TTS voice synthesis; optional for text-only workflows)*:
+  - **Windows:** Install from [espeak-ng releases](https://github.com/espeak-ng/espeak-ng/releases) (default path: `C:\Program Files\eSpeak NG\`).
+  - **Ubuntu / Debian:** `sudo apt-get update && sudo apt-get install -y espeak-ng libespeak-ng-dev`
+  - **macOS:** `brew install espeak-ng`
 
----
+## Local Setup
 
-## 🛠️ Step-by-Step Local Setup
+### Quick Start on Windows
 
-### 1. Clone Repository & Setup Environment
+After cloning, you can run either standalone launcher to automate virtual environment creation, `qwen2.5:1.5b` model download, dependency installation, and server startup:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\start-nodevox.ps1
+```
+
+Or run `.\start-nodevox.bat`.
+
+### Manual Setup (Cross-Platform)
+
+#### 1. Clone the repository
 
 ```bash
 git clone https://github.com/prranavii/NodeVox.git
 cd NodeVox
-cp .env.example .env
 ```
 
----
+Copy the environment template if you want to customize defaults:
 
-### 2. Backend Setup (FastAPI & Voice Engine)
+```bash
+# Linux / macOS
+cp .env.example .env
 
-1. **Create and activate a virtual environment (Python 3.11 / 3.12)**:
-   * *Windows (PowerShell)*:
-     ```powershell
-     python -m venv venv
-     .\venv\Scripts\Activate.ps1
-     ```
-   * *Linux / macOS*:
-     ```bash
-     python3 -m venv venv
-     source venv/bin/activate
-     ```
+# Windows (PowerShell)
+Copy-Item .env.example .env
+```
 
-2. **Install dependencies**:
-   ```bash
-   pip install -r backend/requirements.txt
-   ```
+#### 2. Configure Ollama and pull a model
 
-3. **Verify backend setup & unit tests**:
-   ```bash
-   python backend/test_integration.py
-   ```
+Start the Ollama daemon (if it is not already running as a background service):
 
-4. **Start the FastAPI server**:
-   ```bash
-   uvicorn backend.main:app --host 127.0.0.1 --port 8000 --reload
-   ```
-   * Health & Ollama diagnostics: `http://127.0.0.1:8000/health`
-   * WebSocket endpoint: `ws://127.0.0.1:8000/ws/voice`
+```bash
+ollama serve
+```
 
----
+In a separate terminal, pull a tool-calling model:
 
-### 3. Frontend Setup (React & React Flow Canvas)
+```bash
+# Default used by backend/voice_engine.py and Windows launchers (fast, low RAM)
+ollama pull qwen2.5:1.5b
 
-In a separate terminal window:
+# Higher-accuracy option configured in .env.example
+ollama pull qwen2.5:7b
+```
 
-1. **Navigate to `frontend/`**:
-   ```bash
-   cd frontend
-   ```
+Make sure `OLLAMA_MODEL` matches the tag you pulled.
 
-2. **Install packages**:
-   ```bash
-   npm install
-   ```
+#### 3. Install and start the backend
 
-3. **Start the development server**:
-   ```bash
-   npm run dev
-   ```
-   * Open your browser to `http://127.0.0.1:5173` (or `http://localhost:5173`).
+From the repository root:
 
----
+```bash
+# Windows (PowerShell)
+python -m venv venv
+.\venv\Scripts\Activate.ps1
+pip install -r backend/requirements.txt
 
-## ⚙️ Environment Variables
+# Linux / macOS
+python3 -m venv venv
+source venv/bin/activate
+pip install -r backend/requirements.txt
+```
 
-Configuration defaults can be customized via `.env` or system environment variables:
+Optionally run the integration tests:
+
+```bash
+python backend/test_integration.py
+```
+
+Start the FastAPI server:
+
+```bash
+uvicorn backend.main:app --host 127.0.0.1 --port 8000 --reload
+```
+
+- Health check: `http://127.0.0.1:8000/health`
+- WebSocket endpoint: `ws://127.0.0.1:8000/ws/voice`
+
+#### 4. Install and start the frontend
+
+In a new terminal:
+
+```bash
+cd frontend
+npm install
+npm run dev
+```
+
+Open `http://127.0.0.1:5173` in your browser.
+
+> **Note:** Initial setup requires internet access to install packages and download model weights (Ollama model, faster-whisper, Kokoro TTS, and Silero VAD via `torch.hub`). Once cached, core workflows operate locally.
+
+## Environment Variables
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `HOST` | `127.0.0.1` | Backend bind address |
 | `PORT` | `8000` | Backend HTTP/WebSocket port |
-| `OLLAMA_HOST` | `http://localhost:11434` | Ollama API service host |
-| `OLLAMA_MODEL` | `qwen2.5:7b` | Tool-calling SLM model tag |
-| `WHISPER_MODEL` | `distil-small.en` | Faster-Whisper model size |
-| `WHISPER_COMPUTE_TYPE` | `int8` | CPU/GPU quantization (`int8`, `float32`) |
-| `VAD_SILENCE_THRESHOLD_SEC` | `1.2` | Seconds of silence to trigger turn processing |
-| `KOKORO_VOICE` | `af_heart` | Kokoro TTS voice persona |
-| `ESPEAK_LIBRARY_PATH` | *(auto-detected)* | Custom path to `libespeak-ng.dll` (Windows) |
-| `VITE_WS_URL` | `ws://127.0.0.1:8000/ws/voice` | Frontend WebSocket target |
+| `OLLAMA_HOST` | `http://localhost:11434` | Local Ollama API endpoint (falls back to `OLLAMA_BASE_URL`) |
+| `OLLAMA_MODEL` | `qwen2.5:1.5b` (code) / `qwen2.5:7b` (`.env.example`) | Ollama tool-calling model tag |
+| `WHISPER_MODEL` | `distil-small.en` | faster-whisper model (`distil-small.en`, `small.en`, `base.en`, `tiny.en`) |
+| `WHISPER_COMPUTE_TYPE` | `int8` | Quantization type (`int8`, `float32`, `float16` for GPU) |
+| `VAD_SILENCE_THRESHOLD_SEC` | `0.9` (code) / `1.2` (`.env.example`) | Seconds of silence before ending a speech turn |
+| `KOKORO_VOICE` | `af_heart` | Kokoro TTS voice (`af_heart`, `af_bella`, `af_nicole`, `am_adam`, `am_michael`) |
+| `ESPEAK_LIBRARY_PATH` | *(auto-detected)* | Optional custom path to `libespeak-ng.dll` on Windows |
+| `ALLOWED_ORIGINS` | `*` | Comma-separated CORS allowed origins |
+| `VITE_API_URL` | `http://127.0.0.1:8000` | Optional frontend override for HTTP endpoints |
+| `VITE_WS_URL` | `ws://127.0.0.1:8000/ws/voice` | Optional frontend override for the WebSocket URL |
 
----
+## API and WebSocket Reference
 
-## 📡 WebSocket Protocol Specification (`/ws/voice`)
+### HTTP Endpoints
 
-### Client ➔ Server
-* **Binary Stream**: Raw 16kHz mono 16-bit signed PCM audio frames (4096-sample buffers).
-* **JSON Controls**:
-  ```json
-  { "type": "ping" }
-  { "type": "reset" }
-  { "type": "get_diagram" }
-  { "type": "text_query", "text": "Add an API Gateway connecting to User Service" }
-  ```
+| Method | Path | Purpose |
+| :--- | :--- | :--- |
+| `GET` | `/health` | Service status, active config, and Ollama reachability check |
+| `GET` | `/api/diagram` | Retrieve diagram state scoped to `user_id` and `canvas_id` |
+| `GET` | `/api/canvases` | List active canvas IDs for the requesting user |
+| `POST` | `/api/canvas` | Switch or sync a canvas's nodes and edges |
+| `POST` | `/api/reset` | Reset the specified user's canvas |
+| `POST` | `/api/prompt` | HTTP companion endpoint for text or voice prompts |
+| `POST` | `/api/tts` | Synthesize text to 24 kHz WAV audio on demand |
 
-### Server ➔ Client
-* **Status Updates**:
-  ```json
-  { "type": "status", "state": "listening" | "thinking" | "speaking" }
-  ```
-* **Transcripts**:
-  ```json
-  { "type": "transcript", "text": "User speech...", "is_final": true }
-  ```
-* **Diagram Mutation**:
-  ```json
-  {
-    "type": "diagram_update",
-    "diagram": {
-      "nodes": [{ "id": "auth_service", "data": { "label": "Auth Service", "category": "auth" } }],
-      "edges": [{ "id": "client->auth", "source": "client", "target": "auth_service", "label": "JWT" }]
-    }
-  }
-  ```
-* **Spoken Agent Reply**:
-  ```json
-  { "type": "agent_reply", "text": "Added the Auth Service connected to Client." }
-  ```
-* **Synthesized Audio**:
-  ```json
-  { "type": "audio", "data": "<base64_encoded_24khz_wav>", "format": "wav" }
-  ```
+### WebSocket Protocol (`/ws/voice?user_id=<id>`)
 
----
+**Client to Server:**
+- **Binary:** Raw 16 kHz mono 16-bit signed PCM audio frames.
+- **JSON control messages:**
 
-## 🧪 Manual Verification Checklist
+```json
+{ "type": "ping" }
+{ "type": "set_user", "user_id": "guest_abc" }
+{ "type": "set_canvas", "canvas_id": "default" }
+{ "type": "get_diagram" }
+{ "type": "reset" }
+{ "type": "start_mic" }
+{ "type": "stop_mic" }
+{ "type": "text_query", "text": "Add an API Gateway connecting to User Service" }
+```
 
-- [ ] **Health Check**: Open `http://localhost:8000/health` and verify `"status": "ok"`.
-- [ ] **WebSocket Handshake**: Frontend connects automatically and displays `● Connected` in green.
-- [ ] **Voice / Text Command**: Click **Start Mic** or type into the bottom bar:
-  > *"Create a Next.js client connecting to a FastAPI gateway, which talks to a Postgres database and Redis cache."*
-- [ ] **Live Graph**: Diagram immediately displays 4 structured nodes with icons and arrows arranged cleanly by Dagre.
-- [ ] **TTS Speech**: NodeVox replies aloud with a concise confirmation and transitions between *Thinking* ➔ *Speaking* ➔ *Listening*.
-- [ ] **JSON Export**: Click **Export** or **Copy** to inspect the generated architecture definition.
+**Server to Client:**
+- `status` (`idle` | `listening` | `thinking` | `speaking`)
+- `partial_transcript` and `transcript` (`is_final: true`)
+- `diagram_update` containing `{ nodes: [...], edges: [...] }`
+- `agent_reply` containing the concise conversational response
+- `audio` containing base64-encoded 24 kHz WAV bytes (`format: "wav"`, `sample_rate: 24000`)
+- `pong` and `error`
 
----
+## Verification Checklist
 
-## 📄 License
+- [ ] `http://127.0.0.1:8000/health` returns `"status": "ok"` and `"ollama.reachable": true`.
+- [ ] Frontend connects and displays the green `Connected` indicator.
+- [ ] Submitting *"Create a Next.js client connecting to a FastAPI gateway, which talks to a Postgres database and Redis cache."* renders 4 categorized nodes arranged cleanly by Dagre.
+- [ ] Voice input produces transcripts, updates the graph, and plays back a spoken reply (when eSpeak-NG is installed).
+- [ ] Switching canvases isolates graphs and chat histories, and JSON export produces valid React Flow data.
 
-MIT License. Free to use, adapt, and run locally without restrictions.
+## Documentation Website
+
+The standalone project showcase and local setup portal lives in `docs-site/`:
+
+```bash
+cd docs-site
+npm install
+npm run dev
+```
+
+## Troubleshooting
+
+- **Cannot reach Ollama:** Verify `ollama serve` is running and `OLLAMA_HOST` matches `http://localhost:11434`.
+- **Model not found (HTTP 404):** Pull the exact model matching `OLLAMA_MODEL` (`ollama pull qwen2.5:1.5b` or `qwen2.5:7b`).
+- **Missing Kokoro TTS audio:** Confirm eSpeak-NG is installed; on Windows, set `ESPEAK_LIBRARY_PATH` if installed to a non-default directory.
+- **Microphone blocked or no speech detected:** Open the studio on `http://127.0.0.1:5173` (or `localhost`), grant browser mic permissions, and check backend RMS audio logs.
+
+## License
+
+MIT License.
