@@ -1,0 +1,1 @@
+{"root":["./src/app.tsx","./src/main.tsx","./src/components/codeblock.tsx","./src/components/footer.tsx","./src/components/navbar.tsx","./src/components/projectoverview.tsx","./src/components/runlocally.tsx","./src/components/workspacepreview.tsx","./src/data/nodevoxdata.ts"],"version":"5.9.3"}
